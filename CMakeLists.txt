@@ -40,6 +40,8 @@ foreach(module IN LISTS HAL_MODULE_DIRS)
     file(GLOB_RECURSE module_headers CONFIGURE_DEPENDS
         "${module_dir}/*.h"
     )
+    # SEE0115 preview has its own SDK entry point and build file.
+    list(FILTER module_sources EXCLUDE REGEX "/app/preview/")
     list(APPEND HAL_SOURCE_FILES ${module_sources})
     list(APPEND HAL_HEADER_FILES ${module_headers})
     list(APPEND HAL_INCLUDE_DIRS "${module_dir}")
