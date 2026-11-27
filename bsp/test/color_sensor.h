@@ -1,6 +1,7 @@
 #ifndef BSP_TEST_COLOR_SENSOR_H
 #define BSP_TEST_COLOR_SENSOR_H
 #include "node.h"
+#include "media_info.h"
 #include <atomic>
 #include <condition_variable>
 #include <thread>
@@ -17,6 +18,8 @@ public:
     int stop() override;
     int set_exposure(std::uint32_t value);
     int get_exposure(std::uint32_t& value) const;
+    // 初始化后可查询；失败时不修改 info，生命周期操作由调用方串行执行。
+    int get_output_media_info(std::uint32_t port_index, media_info& info) const override;
     std::uint64_t produced() const { return m_produced.load(); }
     std::uint64_t dropped() const { return m_dropped.load(); }
 private:

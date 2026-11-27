@@ -1,6 +1,13 @@
 #include "color_sensor.h"
 #include <chrono>
 namespace test_bsp {
+int color_sensor::get_output_media_info(std::uint32_t port_index, media_info& info) const
+{
+    if (port_index!=0) { return -2; }
+    if (m_pool.empty()) { return -4; }
+    info={width, height, pixel_format::I420, fps, 1};
+    return 0;
+}
 color_sensor::~color_sensor() { stop(); }
 int color_sensor::init()
 {

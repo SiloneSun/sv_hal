@@ -8,6 +8,7 @@ namespace hal_adaptor {
 // 模拟实现，不接 SDK。控制操作由调用方串行执行。
 class sigma_308_sensor final : public hal::hal_sensor {
 public:
+    sigma_308_sensor() : hal_sensor(0, 1) {}
     std::int8_t init() override;
     std::int8_t deinit() override;
     std::int32_t set_exposure(std::uint32_t exposure_us) override;

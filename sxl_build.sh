@@ -4,7 +4,7 @@ set -euo pipefail
 # Resolve paths relative to this script, independently of the caller's directory.
 project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # Usage: ./sxl_build.sh [platform]; HAL_PLATFORM environment variable is also accepted.
-platform="${1:-${HAL_PLATFORM:-sigma_308}}"
+platform="${1:-${HAL_PLATFORM:-test}}"
 case "${platform}" in
     sigma_308|hisi|test) ;;
     *) printf 'Error: unsupported platform: %s\n' "${platform}" >&2; exit 1 ;;

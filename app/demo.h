@@ -6,4 +6,6 @@
 // 业务入口只接受 HAL 工厂，不接触平台枚举和具体适配类。
 int run_demo(hal::node_factory& factory);
 
+int test_preview(hal::node_factory& factory);
+
 #endif

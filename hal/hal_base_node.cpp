@@ -1,5 +1,21 @@
 #include "hal_base_node.h"
 namespace hal {
+std::int32_t hal_node_port_in::get_media_info(media_info& info) const
+{
+    if (!owner() || owner()->get_inport(index())!=this) { return CONTROL_INVALID_ARGUMENT; }
+    media_info result;
+    auto status=owner()->get_input_media_info(index(),result);
+    if (status==CONTROL_OK) { info=result; }
+    return status;
+}
+std::int32_t hal_node_port_out::get_media_info(media_info& info) const
+{
+    if (!owner() || owner()->get_outport(index())!=this) { return CONTROL_INVALID_ARGUMENT; }
+    media_info result;
+    auto status=owner()->get_output_media_info(index(),result);
+    if (status==CONTROL_OK) { info=result; }
+    return status;
+}
 node::node(std::uint32_t inputs, std::uint32_t outputs)
 {
     for (std::uint32_t i=0; i<inputs; ++i) {

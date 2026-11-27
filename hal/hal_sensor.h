@@ -15,7 +15,8 @@ public:
     virtual std::int32_t get_exposure(std::uint32_t& exposure_us) = 0;
 
 protected:
-    hal_sensor() : node(0, 1) {}
+    // 端口数量由具体 adaptor 根据底层能力确定。
+    hal_sensor(std::uint32_t inputs, std::uint32_t outputs) : node(inputs, outputs) {}
 };
 
 }

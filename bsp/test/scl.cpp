@@ -1,0 +1,55 @@
+#include "scl.h"
+
+namespace test_bsp {
+
+int scl::get_output_media_info(std::uint32_t port_index, media_info& info) const
+{
+    if (port_index!=0) { return -2; }
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_initialized) { return -4; }
+    }
+    // 不持有本节点锁向上游查询，避免与向下游转发的加锁顺序相反。
+    return get_input_media_info(0,info);
+}
+
+int scl::init()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_initialized=true;
+    return 0;
+}
+
+int scl::deinit()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_running) { return -4; }
+    m_initialized=false;
+    return 0;
+}
+
+int scl::start()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_initialized) { return -4; }
+    m_running=true;
+    return 0;
+}
+
+int scl::stop()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_running=false;
+    return 0;
+}
+
+bool scl::data_callback(const frame& value)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_running || !value.buffer) { return false; }
+    // 原样转发帧及共享缓冲引用，不复制像素，也不保留帧。
+    dispatch_frame(value);
+    return true;
+}
+
+}

@@ -1,1 +1,1 @@
-./build/sigma_308/hal_demo
+./build/test/hal_demo

@@ -1,6 +1,7 @@
 #include "demo.h"
 #include "hal/hal_node_factory.h"
 #include <iostream>
+#include "utils/log.h"
 
 int main()
 {
@@ -11,5 +12,8 @@ int main()
         return 1;
     }
 
-    return run_demo(*factory);
+    LOGD("test preview");
+    // run_demo(*factory);
+    auto ret = test_preview(*factory);
+    return ret;
 }

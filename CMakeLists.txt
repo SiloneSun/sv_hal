@@ -27,7 +27,7 @@ set(HAL_SOURCE_FILES)
 set(HAL_HEADER_FILES)
 set(HAL_INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}")
 
-set(HAL_MODULE_DIRS app hal "${HAL_PLATFORM_DIR}")
+set(HAL_MODULE_DIRS app hal "${HAL_PLATFORM_DIR}" utils)
 if(HAL_PLATFORM STREQUAL "test")
     list(APPEND HAL_MODULE_DIRS bsp/test)
 endif()
@@ -61,6 +61,12 @@ include(CTest)
 if(BUILD_TESTING AND HAL_PLATFORM STREQUAL "test")
     add_executable(test_sensor_test
         tests/test_sensor_test.cpp
+        hal/hal_node_factory.cpp
+        hal_adaptor/test/test_factory.cpp
+        hal_adaptor/test/test_isp.cpp
+        hal_adaptor/test/test_scl.cpp
+        bsp/test/scl.cpp
+        bsp/test/isp.cpp
         hal/hal_base_node.cpp
         hal/hal_pipeline.cpp
         hal_adaptor/test/test_sensor.cpp
@@ -72,4 +78,45 @@ if(BUILD_TESTING AND HAL_PLATFORM STREQUAL "test")
     target_link_libraries(test_sensor_test PRIVATE Threads::Threads)
     add_test(NAME test_pipeline COMMAND test_sensor_test)
     set_tests_properties(test_pipeline PROPERTIES TIMEOUT 15)
+
+    add_executable(bsp_isp_test
+        tests/bsp_isp_test.cpp
+        bsp/test/isp.cpp
+        bsp/test/node.cpp
+        bsp/test/color_sensor.cpp
+        bsp/test/file_save.cpp
+    )
+    target_include_directories(bsp_isp_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(bsp_isp_test PRIVATE Threads::Threads)
+    add_test(NAME bsp_isp COMMAND bsp_isp_test)
+    set_tests_properties(bsp_isp PROPERTIES TIMEOUT 10)
+
+    add_executable(bsp_scl_test
+        tests/bsp_scl_test.cpp
+        bsp/test/scl.cpp
+        bsp/test/node.cpp
+        bsp/test/color_sensor.cpp
+        bsp/test/file_save.cpp
+    )
+    target_include_directories(bsp_scl_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(bsp_scl_test PRIVATE Threads::Threads)
+    add_test(NAME bsp_scl COMMAND bsp_scl_test)
+    set_tests_properties(bsp_scl PROPERTIES TIMEOUT 10)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(port_media_info_test
+        tests/port_media_info_test.cpp
+        hal/hal_base_node.cpp
+    )
+    target_include_directories(port_media_info_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME port_media_info COMMAND port_media_info_test)
+
+    add_executable(pipeline_lifecycle_test
+        tests/pipeline_lifecycle_test.cpp
+        hal/hal_base_node.cpp
+        hal/hal_pipeline.cpp
+    )
+    target_include_directories(pipeline_lifecycle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME pipeline_lifecycle COMMAND pipeline_lifecycle_test)
 endif()

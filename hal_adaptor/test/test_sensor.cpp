@@ -1,5 +1,9 @@
 #include "test_sensor.h"
 namespace hal_adaptor {
+std::int32_t test_sensor::get_output_media_info(std::uint32_t index, hal::media_info& info) const
+{
+    return query_media_info(true,index,info);
+}
 std::int8_t test_sensor::init() { return m_bsp->init(); }
 std::int8_t test_sensor::deinit() { return m_bsp->deinit(); }
 std::int8_t test_sensor::start() { return m_bsp->start(); }
