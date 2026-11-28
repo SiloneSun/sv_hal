@@ -1,6 +1,7 @@
 #ifndef HAL_PIPELINE_H
 #define HAL_PIPELINE_H
 #include "hal_base_node.h"
+#include "hal_pipeline_backend.h"
 #include <map>
 #include <string>
 #include <vector>
@@ -9,6 +10,8 @@ namespace hal {
 class pipeline {
 public:
     pipeline() = default;
+    // 创建时确定执行方式；运行过程中不替换 backend。
+    explicit pipeline(std::unique_ptr<pipeline_backend> backend);
     ~pipeline();
     pipeline(const pipeline&) = delete;
     pipeline& operator=(const pipeline&) = delete;
@@ -37,6 +40,8 @@ public:
     std::int8_t connect(hal_node_port_out* out, hal_node_port_in* in);
     std::int8_t disconnect(hal_node_port_out* out, hal_node_port_in* in);
 private:
+    std::int8_t start_node(node& value);
+    std::int8_t stop_node(node& value);
     std::int8_t disconnect_all();
     struct edge { hal_node_port_out* out; hal_node_port_in* in; };
     std::vector<node*> order() const;
@@ -44,6 +49,7 @@ private:
     std::vector<edge> m_edges;
     // 整组清理失败时保留原拓扑顺序，禁止再添加节点或启动。
     std::vector<node*> m_cleanup_order;
+    std::unique_ptr<pipeline_backend> m_backend;
     bool m_initialized = false;
     bool m_running = false;
 };

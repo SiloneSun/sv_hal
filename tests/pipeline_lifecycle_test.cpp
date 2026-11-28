@@ -3,6 +3,7 @@
 #include <iostream>
 #include <vector>
 #include <string>
+#include <utility>
 namespace {
 void check(bool ok, const char* message) {
     if (!ok) { std::cerr << message << '\n'; std::exit(1); }
@@ -21,6 +22,21 @@ struct probe : hal::node {
     std::int8_t connect_next(hal::node&,std::uint32_t,std::uint32_t) override { return 0; }
     std::int8_t disconnect_next(hal::node&,std::uint32_t,std::uint32_t) override {
         events.push_back("disconnect "+name); return fail_disconnect ? -4 : 0;
+    }
+};
+struct backend_probe : hal::pipeline_backend {
+    explicit backend_probe(std::vector<std::string>& events) : events(events) {}
+    std::vector<std::string>& events;
+    std::string fail_start, fail_stop;
+    std::int8_t start_node(hal::node& value) override {
+        const auto& name=dynamic_cast<probe&>(value).name;
+        events.push_back("backend start "+name);
+        return name==fail_start ? hal::CONTROL_INVALID_STATE : hal::CONTROL_OK;
+    }
+    std::int8_t stop_node(hal::node& value) override {
+        const auto& name=dynamic_cast<probe&>(value).name;
+        events.push_back("backend stop "+name);
+        return name==fail_stop ? hal::CONTROL_INVALID_STATE : hal::CONTROL_OK;
     }
 };
 }
@@ -72,6 +88,39 @@ int main() {
         check(events==std::vector<std::string>{"start z","start y","start x","stop y"},"rollback stop failure protects downstream");
         y->fail_stop=false;
         check(rollback.clear_nodes()==0,"retry failed start cleanup");
+    }
+    {
+        auto upstream=std::make_shared<probe>("up",events);
+        auto downstream=std::make_shared<probe>("down",events);
+        upstream->init(); downstream->init();
+        auto backend=std::make_unique<backend_probe>(events);
+        auto* control=backend.get();
+        hal::pipeline delegated(std::move(backend));
+        check(delegated.add_node("up",upstream)==0 && delegated.add_node("down",downstream)==0 &&
+              delegated.init()==0 && delegated.connect(upstream->get_outport(),downstream->get_inport())==0,
+              "backend setup");
+        events.clear();
+        check(delegated.start()==0,"backend start");
+        check(events==std::vector<std::string>{"backend start down","backend start up"},
+              "backend starts downstream first without node start duplication");
+        control->fail_stop="up"; events.clear();
+        check(delegated.stop()!=0 && events==std::vector<std::string>{"backend stop up"},
+              "backend stop failure preserves downstream and does not fall back");
+        control->fail_stop.clear(); events.clear();
+        check(delegated.stop()==0 && events==std::vector<std::string>{"backend stop up","backend stop down"},
+              "backend stop retry");
+        control->fail_start="up"; events.clear();
+        check(delegated.start()!=0 && events==std::vector<std::string>{
+                  "backend start down","backend start up","backend stop down"},
+              "backend start failure rolls back through same backend");
+        control->fail_start.clear();
+        check(delegated.start()==0,"backend restart after rollback");
+        events.clear();
+        check(delegated.clear_nodes()==0,"backend cleanup");
+        check(events==std::vector<std::string>{"backend stop up","backend stop down",
+                  "disconnect up","deinit down","deinit up"},
+              "backend only handles stop; node adaptors retain disconnect and deinit");
+        check(delegated.deinit()==0,"backend pipeline deinit");
     }
     std::cout << "Pipeline lifecycle checks passed.\n";
     return 0;

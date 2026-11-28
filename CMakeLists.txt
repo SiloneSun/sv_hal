@@ -105,6 +105,17 @@ if(BUILD_TESTING AND HAL_PLATFORM STREQUAL "test")
 endif()
 
 if(BUILD_TESTING)
+    # camera lifecycle uses a software factory and does not access platform SDKs.
+    add_executable(camera_lifecycle_test
+        tests/camera_lifecycle_test.cpp
+        app/camera/camera.cpp
+        hal/hal_node_factory.cpp
+        hal/hal_base_node.cpp
+        hal/hal_pipeline.cpp
+    )
+    target_include_directories(camera_lifecycle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME camera_lifecycle COMMAND camera_lifecycle_test)
+
     add_executable(port_media_info_test
         tests/port_media_info_test.cpp
         hal/hal_base_node.cpp

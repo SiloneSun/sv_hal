@@ -18,3 +18,5 @@ Makefile
 *.a
 *.out
 *.exe
+# SDK ARM dependency files
+*.user.arm.d

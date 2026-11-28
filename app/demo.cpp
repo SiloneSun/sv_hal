@@ -145,6 +145,5 @@ int test_preview(hal::node_factory& factory)
 
     CHECK_AND_RETURN(pipeline.clear_nodes(), "Pipeline clear_nodes failed");
     CHECK_AND_RETURN(pipeline.deinit(), "Pipeline deinitialization failed");
-    #undef CHECK_AND_RETURN
     return 0;
 }

@@ -1,6 +1,20 @@
 #include "hal_pipeline.h"
 #include <algorithm>
+#include <utility>
 namespace hal {
+pipeline::pipeline(std::unique_ptr<pipeline_backend> backend)
+    : m_backend(std::move(backend)) {}
+
+std::int8_t pipeline::start_node(node& value)
+{
+    return m_backend ? m_backend->start_node(value) : value.start();
+}
+
+std::int8_t pipeline::stop_node(node& value)
+{
+    return m_backend ? m_backend->stop_node(value) : value.stop();
+}
+
 pipeline::~pipeline()
 {
     // 正常路径应显式 clear_nodes，以便处理错误；析构只能尽力回收。
@@ -132,11 +146,11 @@ std::int8_t pipeline::start()
     std::vector<node*> started;
     // 先准备下游，再启动上游生产者；共享节点只执行一次。
     for (auto it=nodes.rbegin();it!=nodes.rend();++it) {
-        auto status=(*it)->start();
+        auto status=start_node(**it);
         if (status!=0) {
             // 若回滚停止失败，保留运行状态，让 clear_nodes 可以再次停止。
             for (auto rollback=started.rbegin();rollback!=started.rend();++rollback) {
-                if ((*rollback)->stop()!=0) { m_running=true; break; }
+                if (stop_node(**rollback)!=0) { m_running=true; break; }
             }
             return status;
         }
@@ -150,7 +164,7 @@ std::int8_t pipeline::stop()
     // 上游先退出并 join；下游随后排空队列。
     const auto nodes=m_cleanup_order.empty() ? order() : m_cleanup_order;
     for (auto* value:nodes) {
-        auto status=value->stop();
+        auto status=stop_node(*value);
         if (status!=0) { m_running=true; return status; }
     }
     m_running=false;

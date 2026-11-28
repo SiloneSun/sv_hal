@@ -4,6 +4,7 @@
 #include <memory>
 #include "hardware_type.h"
 #include "hal_base_node.h"
+#include "hal_pipeline_backend.h"
 
 namespace hal {
 
@@ -12,6 +13,9 @@ class node_factory {
 public:
     virtual ~node_factory();
     virtual std::shared_ptr<node> create_hal_adaptor(HW_TYPE hw_type) = 0;
+    // 默认不需要平台 backend；test/hisi 等工厂无需覆盖。
+    virtual std::unique_ptr<pipeline_backend> create_pipeline_backend()
+    { return nullptr; }
 
 protected:
     node_factory();
