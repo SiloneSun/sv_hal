@@ -35,7 +35,9 @@ std::int8_t sigma_308_isp::init()
         LOGD("308G ISP: IQ file unavailable: %s", iq_file);
         return hal::CONTROL_INVALID_STATE;
     }
-    auto isp = sv_isp_pocket::get_instance("hal308_isp", 0, {0}, iq_file);
+    // 在 ISP 统一校正方向，让所有下游节点使用同一方向的图像。
+    auto isp = sv_isp_pocket::get_instance("hal308_isp", 0, {0}, iq_file, "",
+                                           false, false, sv::sv_isp::rotate_180);
     if (!isp) {
         LOGD("308G ISP: creation failed");
         return hal::CONTROL_INVALID_STATE;

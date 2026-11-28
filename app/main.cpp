@@ -2,10 +2,33 @@
 #include "hal/hal_node_factory.h"
 #include "utils/log.h"
 #include <chrono>
+#include <csignal>
 #include <thread>
+
+namespace {
+
+volatile std::sig_atomic_t exit_requested = 0;
+
+void sig_handler(int)
+{
+    // 信号处理函数只置位；节点停止和资源释放留给主线程。
+    exit_requested = 1;
+    return;
+}
+
+}
 
 int main()
 {
+    struct sigaction action{};
+    action.sa_handler = sig_handler;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, nullptr) != 0 ||
+        sigaction(SIGTERM, &action, nullptr) != 0) {
+        LOGD("Failed to register exit signal handler");
+        return 1;
+    }
+
     // 平台由构建选择，App 只调用 HAL 公共入口。
     auto factory = hal::create_factory();
     if (!factory) {
@@ -18,12 +41,14 @@ int main()
     int result = camera.init();
     if (result != 0) {
         LOGD("Camera initialization failed, status=%d", result);
-    } else {
+    } else if (!exit_requested) {
         result = camera.start();
         if (result != 0) {
             LOGD("Camera start failed, status=%d", result);
         } else {
-            std::this_thread::sleep_for(std::chrono::seconds(3));
+            while (!exit_requested) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
         }
     }
 
