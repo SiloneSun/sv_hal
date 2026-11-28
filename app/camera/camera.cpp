@@ -1,10 +1,8 @@
 #include "camera.h"
 #include "hal/hal_node_factory.h"
 #include "hal/hal_pipeline.h"
-#include "hal/hal_frame_sink.h"
+#include "hal/hal_linux_fb.h"
 #include "utils/log.h"
-#include <cstdio>
-#include <ctime>
 
 namespace sx_app {
 
@@ -97,50 +95,23 @@ int camera::init_preview_part()
         LOGD("Camera: ISP -> SCL connection failed, status=%d", status);
         return status;
     }
-    status = create_node(hal::HW_TYPE_FRAME_SINK, "file");
+    status = create_node(hal::HW_TYPE_LINUX_FB, "fb");
     if (status != 0) { return status; }
-    const auto sink = std::dynamic_pointer_cast<hal::hal_frame_sink>(pipeline.get_node("file"));
-    if (!sink) {
-        LOGD("Camera: factory FRAME_SINK does not implement hal_frame_sink");
+    const auto fb = std::dynamic_pointer_cast<hal::hal_linux_fb>(pipeline.get_node("fb"));
+    if (!fb) {
+        LOGD("Camera: factory LINUX_FB does not implement hal_linux_fb");
         return hal::CONTROL_UNSUPPORTED;
     }
     output = scl->get_outport(0);
-    input = sink->get_inport(0);
+    input = fb->get_inport(0);
     if (!output || !input) { return hal::CONTROL_UNSUPPORTED; }
-    hal::media_info media;
-    status = output->get_media_info(media);
-    if (status != 0) { return status; }
-    if (media.format != hal::pixel_format::NV12 && media.format != hal::pixel_format::I420) {
-        LOGD("Camera: unsupported capture file format");
-        return hal::CONTROL_UNSUPPORTED;
-    }
-    const auto now = std::time(nullptr);
-    std::tm local_time{};
-    char timestamp[32];
-    if (now == static_cast<std::time_t>(-1) || !localtime_r(&now, &local_time) ||
-        std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%d_%H-%M-%S", &local_time) == 0) {
-        return hal::CONTROL_INVALID_STATE;
-    }
-    char filename[128];
-    const int size = std::snprintf(filename, sizeof(filename), "capture_%s_%ux%u.yuv",
-        timestamp, static_cast<unsigned>(media.width), static_cast<unsigned>(media.height));
-    if (size < 0 || static_cast<std::size_t>(size) >= sizeof(filename)) {
-        return hal::CONTROL_INVALID_STATE;
-    }
-    // 保存到运行目录；路径准备好以后 adaptor 才提供可绑定的 BSP file 输入口。
-    status = sink->set_path(filename);
-    if (status != 0) {
-        LOGD("Camera: failed to prepare '%s', status=%d", filename, status);
-        return status;
-    }
-    // App 只描述逻辑连接，是否经 pull 由 SCL adaptor 判断。
+    // App 只描述显示链路；软件取帧、格式转换及显存操作由 adaptor/BSP 完成。
     status = pipeline.connect(output, input);
     if (status != 0) {
-        LOGD("Camera: SCL -> file connection failed, status=%d", status);
+        LOGD("Camera: SCL -> fb connection failed, status=%d", status);
         return status;
     }
-    LOGD("Camera: Sensor -> ISP -> SCL -> file initialized, path=%s, format=%s", filename,
-         media.format == hal::pixel_format::NV12 ? "NV12" : "I420");
+    LOGD("Camera: Sensor -> ISP -> SCL -> fb initialized");
     return hal::CONTROL_OK;
 }
 

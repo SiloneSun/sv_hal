@@ -11,6 +11,7 @@ namespace hal {
         HW_TYPE_SCL,
         HW_TYPE_VENC,
         HW_TYPE_FRAME_SINK,
+        HW_TYPE_LINUX_FB,
         // 其他硬件类型...
     };
    

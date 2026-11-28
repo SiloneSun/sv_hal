@@ -1,7 +1,6 @@
 #include "app/camera/camera.h"
 #include "hal/hal_node_factory.h"
-#include "hal/hal_frame_sink.h"
-#include <algorithm>
+#include "hal/hal_linux_fb.h"
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -48,47 +47,34 @@ private:
     std::vector<std::string>& m_events;
 };
 
-class camera_file final : public hal::hal_frame_sink {
+class camera_fb final : public hal::hal_linux_fb {
 public:
-    camera_file(bool fail_init, bool fail_path, std::vector<std::string>& events, std::string& path)
-        : m_fail_init(fail_init), m_fail_path(fail_path), m_events(events), m_path(path) {}
+    camera_fb(bool fail, std::vector<std::string>& events)
+        : hal_linux_fb(1, 0), m_fail(fail), m_events(events) {}
     std::int8_t init() override {
-        m_events.push_back("init file");
-        return m_fail_init ? hal::CONTROL_INVALID_STATE : hal::CONTROL_OK;
+        m_events.push_back("init fb");
+        return m_fail ? hal::CONTROL_INVALID_STATE : hal::CONTROL_OK;
     }
-    std::int8_t deinit() override { m_events.push_back("deinit file"); return 0; }
-    std::int8_t start() override {
-        m_events.push_back("start file");
-        return m_path.empty() ? hal::CONTROL_INVALID_STATE : hal::CONTROL_OK;
-    }
-    std::int8_t stop() override { m_events.push_back("stop file"); return 0; }
-    std::int32_t set_path(const std::string& path) override {
-        m_events.push_back("set path file");
-        if (m_fail_path) { return hal::CONTROL_INVALID_STATE; }
-        m_path = path;
-        return 0;
-    }
+    std::int8_t deinit() override { m_events.push_back("deinit fb"); return 0; }
+    std::int8_t start() override { m_events.push_back("start fb"); return 0; }
+    std::int8_t stop() override { m_events.push_back("stop fb"); return 0; }
 private:
-    bool m_fail_init;
-    bool m_fail_path;
+    bool m_fail;
     std::vector<std::string>& m_events;
-    std::string& m_path;
 };
 
 class camera_factory final : public hal::node_factory {
 public:
     bool fail_isp = false;
     bool fail_scl = false;
-    bool fail_file = false;
-    bool fail_path = false;
-    std::string path;
+    bool fail_fb = false;
     std::vector<std::string> events;
     std::shared_ptr<hal::node> create_hal_adaptor(hal::HW_TYPE type) override {
         if (type == hal::HW_TYPE_SENSOR) { return std::make_shared<camera_node>("sensor", false, events); }
         if (type == hal::HW_TYPE_ISP) { return std::make_shared<camera_node>("isp", fail_isp, events); }
         if (type == hal::HW_TYPE_SCL) { return std::make_shared<camera_node>("scl", fail_scl, events); }
-        if (type == hal::HW_TYPE_FRAME_SINK) {
-            return std::make_shared<camera_file>(fail_file, fail_path, events, path);
+        if (type == hal::HW_TYPE_LINUX_FB) {
+            return std::make_shared<camera_fb>(fail_fb, events);
         }
         return nullptr;
     }
@@ -102,21 +88,17 @@ int main()
     check(camera.start() == hal::CONTROL_INVALID_STATE, "start before init must fail");
     check(camera.init() == 0, "initialize preview");
     check(factory.events == std::vector<std::string>{"init sensor", "init isp", "connect sensor",
-              "init scl", "connect isp", "init file", "set path file", "connect scl"},
+              "init scl", "connect isp", "init fb", "connect scl"},
           "initialize Sensor before ISP and bind after registration");
-    check(factory.path.find("capture_") == 0 &&
-              factory.path.size() >= 12 &&
-              factory.path.compare(factory.path.size() - 12, 12, "_170x304.yuv") == 0,
-          "capture filename must use SCL output dimensions");
     factory.events.clear();
     check(camera.init() == 0 && factory.events.empty(), "init must be idempotent");
     check(camera.start() == 0, "start preview");
-    check(factory.events == std::vector<std::string>{"start file", "start scl", "start isp", "start sensor"},
+    check(factory.events == std::vector<std::string>{"start fb", "start scl", "start isp", "start sensor"},
           "start downstream first");
     factory.events.clear();
     check(camera.deinit() == 0, "deinit running camera");
-    check(factory.events == std::vector<std::string>{"stop sensor", "stop isp", "stop scl", "stop file",
-              "disconnect scl", "disconnect isp", "disconnect sensor", "deinit file",
+    check(factory.events == std::vector<std::string>{"stop sensor", "stop isp", "stop scl", "stop fb",
+              "disconnect scl", "disconnect isp", "disconnect sensor", "deinit fb",
               "deinit scl", "deinit isp", "deinit sensor"}, "cleanup must stop, disconnect and release downstream first");
     factory.events.clear();
     check(camera.deinit() == 0 && camera.stop() == 0 && factory.events.empty(), "empty cleanup is idempotent");
@@ -134,23 +116,14 @@ int main()
               "deinit isp", "deinit sensor"}, "release upstream chain after SCL init failure");
     check(camera.start() == hal::CONTROL_INVALID_STATE, "failed SCL init must prevent start");
     factory.fail_scl = false;
-    factory.fail_file = true;
+    factory.fail_fb = true;
     factory.events.clear();
-    check(camera.init() != 0, "propagate file init failure");
+    check(camera.init() != 0, "propagate fb init failure");
     check(factory.events == std::vector<std::string>{"init sensor", "init isp", "connect sensor",
-              "init scl", "connect isp", "init file", "deinit file", "stop sensor", "stop isp",
+              "init scl", "connect isp", "init fb", "deinit fb", "stop sensor", "stop isp",
               "stop scl", "disconnect isp", "disconnect sensor", "deinit scl", "deinit isp",
-              "deinit sensor"}, "release complete upstream chain after file init failure");
-    factory.fail_file = false;
-    factory.fail_path = true;
-    factory.events.clear();
-    check(camera.init() != 0, "propagate file path failure");
-    for (const auto* name : {"sensor", "isp", "scl", "file"}) {
-        check(std::count(factory.events.begin(), factory.events.end(), std::string("deinit ") + name) == 1,
-              "path failure must release every initialized node once");
-    }
-    check(camera.start() == hal::CONTROL_INVALID_STATE, "path failure must prevent start");
-    factory.fail_path = false;
+              "deinit sensor"}, "release complete upstream chain after fb init failure");
+    factory.fail_fb = false;
     check(camera.init() == 0 && camera.start() == 0 && camera.deinit() == 0,
           "camera must be reusable after cleanup");
     std::cout << "Camera lifecycle checks passed.\n";

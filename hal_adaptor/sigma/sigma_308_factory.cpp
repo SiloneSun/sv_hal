@@ -3,6 +3,7 @@
 #include "sigma_308_isp.h"
 #include "sigma_308_scl.h"
 #include "sigma_308_frame_sink.h"
+#include "sigma_308_linux_fb.h"
 #include "sigma_308_pipeline_backend.h"
 
 namespace hal_adaptor {
@@ -27,6 +28,8 @@ sigma_308_factory::create_hal_adaptor(hal::HW_TYPE hw_type)
         return std::make_shared<sigma_308_scl>(170, 304);
     case hal::HW_TYPE_FRAME_SINK:
         return std::make_shared<sigma_308_frame_sink>();
+    case hal::HW_TYPE_LINUX_FB:
+        return std::make_shared<sigma_308_linux_fb>();
     default:
         return nullptr;
     }
