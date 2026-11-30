@@ -1,6 +1,6 @@
 #include "sigma_308_isp.h"
 #include "sigma_308_element_control.h"
-#include "sv_isp_pocket.h"
+#include "bsp/308g/preview_isp.h"
 #include "sv_calibrate_service.h"
 #include "mi_sensor.h"
 #include <cstring>
@@ -36,8 +36,8 @@ std::int8_t sigma_308_isp::init()
         return hal::CONTROL_INVALID_STATE;
     }
     // 在 ISP 统一校正方向，让所有下游节点使用同一方向的图像。
-    auto isp = sv_isp_pocket::get_instance("hal308_isp", 0, {0}, iq_file, "",
-                                           false, false, sv::sv_isp::rotate_180);
+    auto isp = bsp_308g::preview_isp::create("hal308_isp", 0, {0}, iq_file,
+                                          sv::sv_isp::rotate_180);
     if (!isp) {
         LOGD("308G ISP: creation failed");
         return hal::CONTROL_INVALID_STATE;
@@ -79,7 +79,12 @@ std::int8_t sigma_308_isp::start()
     if (m_running) { return hal::CONTROL_OK; }
     const auto status = check_start();
     if (status != 0) { return status; }
-    sigma_308_start_element(m_bsp);
+    if (!m_bsp->enable_input()) { return hal::CONTROL_INVALID_STATE; }
+    if (!m_bsp->start()) {
+        // 若回滚解绑失败，保留运行标志供 pipeline 再次 stop。
+        m_running = !m_bsp->disable_input();
+        return hal::CONTROL_INVALID_STATE;
+    }
     // 这里只表示已发起启动，IQ/校准仍由 BSP 异步完成。
     // 不在这里等待，否则会阻塞 HAL 随后启动上游 Sensor。
     m_running = true;
@@ -88,28 +93,23 @@ std::int8_t sigma_308_isp::start()
 
 std::int8_t sigma_308_isp::stop()
 {
+    // 即使未开始预览也允许调用；解绑失败时保留状态供 pipeline 重试。
+    if (m_bsp && !m_bsp->disable_input()) { return hal::CONTROL_INVALID_STATE; }
     if (!m_running) { return hal::CONTROL_OK; }
-    sigma_308_stop_element(m_bsp);
+    if (!m_bsp->stop()) { return hal::CONTROL_INVALID_STATE; }
     m_running = false;
     return hal::CONTROL_OK;
 }
 
-std::int8_t sigma_308_isp::start_with(sigma_308_element_control& control)
+std::int8_t sigma_308_isp::start_with(sigma_308_element_control&)
 {
-    if (m_running) { return hal::CONTROL_OK; }
-    const auto status = check_start();
-    if (status != 0) { return status; }
-    control.start_one(m_bsp);
-    m_running = true;
-    return hal::CONTROL_OK;
+    // 本地 BSP 提供公开且有返回值的启停接口，无需借用 graph 的访问权限。
+    return start();
 }
 
-std::int8_t sigma_308_isp::stop_with(sigma_308_element_control& control)
+std::int8_t sigma_308_isp::stop_with(sigma_308_element_control&)
 {
-    if (!m_running) { return hal::CONTROL_OK; }
-    control.stop_one(m_bsp);
-    m_running = false;
-    return hal::CONTROL_OK;
+    return stop();
 }
 
 bool sigma_308_isp::get_input_endpoint(std::uint32_t index, bsp_308g::input_endpoint& endpoint) const

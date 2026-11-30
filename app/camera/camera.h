@@ -22,13 +22,17 @@ public:
     int start();
     int stop();
 
-private:
-    int init_preview_part();
+    // 功能生命周期：准备不出流；停止保留资源，可再次启动。
+    int preparePreview();
+    int startPreview();
+    int stopPreview();
+    int releasePreview();
 
+private:
     // 外部提供并持有工厂，其生命周期必须覆盖 camera。
     hal::node_factory& m_factory;
     std::unique_ptr<hal::pipeline> m_preview_pipeline;
-    bool m_initialized = false;
+    bool m_preview_prepared = false;
 };
 
 }

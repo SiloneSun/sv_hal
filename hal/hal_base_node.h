@@ -13,6 +13,9 @@ public:
     virtual ~node();
     node(const node&) = delete;
     node& operator=(const node&) = delete;
+    // init/connect 只准备资源和连接，不能因此向下游传帧。
+    // start 才导通数据；stop 停流并保留资源、逻辑连接，供再次 start。
+    // adaptor 可按平台需要提前准备底层连接，或将实际绑定延迟到 start。
     virtual std::int8_t init() = 0;
     virtual std::int8_t deinit() = 0;
     virtual std::int8_t start() { return CONTROL_UNSUPPORTED; }

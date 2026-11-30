@@ -49,17 +49,26 @@ private:
 
 class camera_fb final : public hal::hal_linux_fb {
 public:
-    camera_fb(bool fail, std::vector<std::string>& events)
-        : hal_linux_fb(1, 0), m_fail(fail), m_events(events) {}
+    camera_fb(bool fail, bool& fail_start, bool& fail_stop, std::vector<std::string>& events)
+        : hal_linux_fb(1, 0), m_fail(fail), m_fail_start(fail_start),
+          m_fail_stop(fail_stop), m_events(events) {}
     std::int8_t init() override {
         m_events.push_back("init fb");
         return m_fail ? hal::CONTROL_INVALID_STATE : hal::CONTROL_OK;
     }
     std::int8_t deinit() override { m_events.push_back("deinit fb"); return 0; }
-    std::int8_t start() override { m_events.push_back("start fb"); return 0; }
-    std::int8_t stop() override { m_events.push_back("stop fb"); return 0; }
+    std::int8_t start() override {
+        m_events.push_back("start fb");
+        return m_fail_start ? hal::CONTROL_INVALID_STATE : hal::CONTROL_OK;
+    }
+    std::int8_t stop() override {
+        m_events.push_back("stop fb");
+        return m_fail_stop ? hal::CONTROL_INVALID_STATE : hal::CONTROL_OK;
+    }
 private:
     bool m_fail;
+    bool& m_fail_start;
+    bool& m_fail_stop;
     std::vector<std::string>& m_events;
 };
 
@@ -68,13 +77,15 @@ public:
     bool fail_isp = false;
     bool fail_scl = false;
     bool fail_fb = false;
+    bool fail_start_fb = false;
+    bool fail_stop_fb = false;
     std::vector<std::string> events;
     std::shared_ptr<hal::node> create_hal_adaptor(hal::HW_TYPE type) override {
         if (type == hal::HW_TYPE_SENSOR) { return std::make_shared<camera_node>("sensor", false, events); }
         if (type == hal::HW_TYPE_ISP) { return std::make_shared<camera_node>("isp", fail_isp, events); }
         if (type == hal::HW_TYPE_SCL) { return std::make_shared<camera_node>("scl", fail_scl, events); }
         if (type == hal::HW_TYPE_LINUX_FB) {
-            return std::make_shared<camera_fb>(fail_fb, events);
+            return std::make_shared<camera_fb>(fail_fb, fail_start_fb, fail_stop_fb, events);
         }
         return nullptr;
     }
@@ -83,6 +94,60 @@ public:
 
 int main()
 {
+    // 直接使用功能接口：准备不启动，停止后可重启，释放后可重新准备。
+    {
+        camera_factory preview_factory;
+        sx_app::camera preview(preview_factory);
+        check(preview.startPreview() == hal::CONTROL_INVALID_STATE,
+              "startPreview before preparation must fail");
+        check(preview.preparePreview() == 0, "preparePreview");
+        for (const auto& event : preview_factory.events) {
+            check(event.find("start ") != 0, "preparePreview must not start nodes");
+        }
+        preview_factory.events.clear();
+        check(preview.preparePreview() == 0 && preview_factory.events.empty(),
+              "preparePreview must be idempotent");
+        check(preview.releasePreview() == 0, "release without starting");
+        check(preview.startPreview() == hal::CONTROL_INVALID_STATE,
+              "released preview must not start");
+        check(preview.preparePreview() == 0 && preview.startPreview() == 0,
+              "prepare and start after release");
+        check(preview.stopPreview() == 0, "stopPreview");
+        preview_factory.events.clear();
+        check(preview.startPreview() == 0, "restart prepared preview");
+        check(preview_factory.events == std::vector<std::string>{
+                  "start fb", "start scl", "start isp", "start sensor"},
+              "restart must reuse nodes and connections");
+        check(preview.releasePreview() == 0, "release running preview");
+        preview_factory.events.clear();
+        check(preview.releasePreview() == 0 && preview.stopPreview() == 0 &&
+                  preview_factory.events.empty(), "empty preview cleanup is idempotent");
+        preview_factory.fail_fb = true;
+        check(preview.preparePreview() != 0, "preparePreview propagates failure");
+        check(preview.startPreview() == hal::CONTROL_INVALID_STATE,
+              "failed preparation must prevent startPreview");
+        preview_factory.fail_fb = false;
+        check(preview.preparePreview() == 0 && preview.releasePreview() == 0,
+              "preparation failure must allow retry");
+        check(preview.preparePreview() == 0, "prepare before start failure");
+        preview_factory.fail_start_fb = true;
+        check(preview.startPreview() != 0, "propagate start failure");
+        preview_factory.fail_start_fb = false;
+        check(preview.startPreview() == hal::CONTROL_INVALID_STATE,
+              "start failure must require release before retry");
+        check(preview.releasePreview() == 0, "release after start failure");
+        check(preview.preparePreview() == 0 && preview.startPreview() == 0,
+              "start before stop failure");
+        preview_factory.fail_stop_fb = true;
+        check(preview.stopPreview() != 0, "propagate stop failure");
+        preview_factory.events.clear();
+        check(preview.startPreview() == hal::CONTROL_INVALID_STATE &&
+                  preview_factory.events.empty(), "partial stop must not falsely report restart success");
+        check(preview.releasePreview() != 0, "retain state while stop keeps failing");
+        preview_factory.fail_stop_fb = false;
+        check(preview.releasePreview() == 0, "retry release after stop failure");
+    }
+
     camera_factory factory;
     sx_app::camera camera(factory);
     check(camera.start() == hal::CONTROL_INVALID_STATE, "start before init must fail");

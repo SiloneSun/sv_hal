@@ -37,6 +37,7 @@ public:
     std::int8_t clear_nodes();
 
     std::shared_ptr<node> get_node(std::string name);
+    // 建立逻辑连接；不因 connect 开始传帧，实际导通由节点 start 控制。
     std::int8_t connect(hal_node_port_out* out, hal_node_port_in* in);
     std::int8_t disconnect(hal_node_port_out* out, hal_node_port_in* in);
 private:

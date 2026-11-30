@@ -4,11 +4,11 @@
 #include "hal/hal_isp.h"
 #include "sigma_308_endpoint.h"
 
-class sv_isp_pocket;
+namespace bsp_308g { class preview_isp; }
 
 namespace hal_adaptor {
 // 端口数量对应当前 BSP sv_isp 的 1 入 3 出；不是 HAL 对 ISP 的限制。
-// 首版使用 ISP device 0、Sensor 0，无旋转、镜像和裁剪。
+// 使用 ISP device 0、Sensor 0，统一旋转 180 度，输入硬件绑定延迟到 start。
 class sigma_308_isp final : public hal::hal_isp, public sigma_308_endpoint {
 public:
     sigma_308_isp() : hal_isp(1, 3) {}
@@ -29,7 +29,7 @@ protected:
 
 private:
     std::int8_t check_start() const;
-    std::shared_ptr<sv_isp_pocket> m_bsp;
+    std::shared_ptr<bsp_308g::preview_isp> m_bsp;
     bool m_running = false;
 };
 }
