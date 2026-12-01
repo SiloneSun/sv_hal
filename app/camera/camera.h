@@ -31,7 +31,8 @@ public:
 private:
     // 外部提供并持有工厂，其生命周期必须覆盖 camera。
     hal::node_factory& m_factory;
-    std::unique_ptr<hal::pipeline> m_preview_pipeline;
+    // 相机各功能共用；预览仅持有自己的资源、运行申请。
+    std::unique_ptr<hal::pipeline> m_pipeline;
     bool m_preview_prepared = false;
 };
 

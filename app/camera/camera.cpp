@@ -20,98 +20,51 @@ camera::~camera()
 int camera::init() { return preparePreview(); }
 int camera::start() { return startPreview(); }
 int camera::stop() { return stopPreview(); }
-int camera::deinit() { return releasePreview(); }
+int camera::deinit()
+{
+    const int status = releasePreview();
+    if (status != 0 || !m_pipeline) { return status; }
+    // 相机整体退出才释放公共 pipeline；releasePreview 只释放预览申请。
+    const int result = m_pipeline->deinit();
+    if (result == 0) { m_pipeline.reset(); }
+    return result;
+}
 
 int camera::preparePreview()
 {
     if (m_preview_prepared) { return hal::CONTROL_OK; }
-    // 清理失败时保留原 pipeline，必须先 releasePreview 成功后重试。
-    if (m_preview_pipeline) { return hal::CONTROL_INVALID_STATE; }
-    const auto prepare = [&]() -> int {
-        m_preview_pipeline = std::make_unique<hal::pipeline>(m_factory.create_pipeline_backend());
-        auto& pipeline = *m_preview_pipeline;
-        int status = pipeline.init();
-        if (status != 0) { return status; }
-
-        // 节点先 init 再登记。Sensor/VIF 必须先初始化，ISP 才能识别模组和选择 IQ。
-        const auto create_node = [&](hal::HW_TYPE type, const char* name) -> int {
-            auto value = m_factory.create_hal_adaptor(type);
-            if (!value) {
-                LOGD("Camera: failed to create '%s' node", name);
+    if (!m_pipeline) {
+        m_pipeline = std::make_unique<hal::pipeline>(m_factory.create_pipeline_backend());
+        const int status = m_pipeline->init();
+        if (status != 0) { m_pipeline.reset(); return status; }
+    }
+    const int status = m_pipeline->prepare_feature("preview",
+        [&](hal::pipeline::resource_request& request) -> std::int8_t {
+            const auto acquire = [&](hal::HW_TYPE type, const char* name) {
+                return request.acquire_node(name, [&] { return m_factory.create_hal_adaptor(type); });
+            };
+            // 先初始化 Sensor，再初始化 ISP；连接上游后，下游才能取得媒体信息。
+            auto result = acquire(hal::HW_TYPE_SENSOR, "sensor");
+            if (result != 0) { return result; }
+            result = acquire(hal::HW_TYPE_ISP, "isp");
+            if (result != 0) { return result; }
+            result = request.connect("sensor", 0, "isp", 0);
+            if (result != 0) { return result; }
+            result = acquire(hal::HW_TYPE_SCL, "scl");
+            if (result != 0) { return result; }
+            result = request.connect("isp", 0, "scl", 0);
+            if (result != 0) { return result; }
+            result = acquire(hal::HW_TYPE_LINUX_FB, "fb");
+            if (result != 0) { return result; }
+            if (!std::dynamic_pointer_cast<hal::hal_linux_fb>(m_pipeline->get_node("fb"))) {
                 return hal::CONTROL_UNSUPPORTED;
             }
-            int result = value->init();
-            if (result == 0) {
-                result = pipeline.add_node(name, value);
-            }
-            if (result != 0) {
-                LOGD("Camera: failed to initialize/register '%s', status=%d", name, result);
-                // 尚未登记的节点由本函数回收，已登记的节点由 pipeline 统一回收。
-                const int cleanup_status = value->deinit();
-                if (cleanup_status != 0) {
-                    LOGD("Camera: '%s' cleanup failed, status=%d", name, cleanup_status);
-                }
-            }
-            return result;
-        };
-
-        status = create_node(hal::HW_TYPE_SENSOR, "sensor");
-        if (status != 0) { return status; }
-        status = create_node(hal::HW_TYPE_ISP, "isp");
-        if (status != 0) { return status; }
-
-        const auto sensor = pipeline.get_node("sensor");
-        const auto isp = pipeline.get_node("isp");
-        auto* output = sensor->get_outport(0);
-        auto* input = isp->get_inport(0);
-        if (!output || !input) {
-            LOGD("Camera: Sensor output[0] or ISP input[0] unavailable");
-            return hal::CONTROL_UNSUPPORTED;
-        }
-        status = pipeline.connect(output, input);
-        if (status != 0) {
-            LOGD("Camera: Sensor -> ISP connection failed, status=%d", status);
-            return status;
-        }
-        // 先接好上游，再创建 SCL；初始化失败时清理仍沿原有上游拓扑执行。
-        status = create_node(hal::HW_TYPE_SCL, "scl");
-        if (status != 0) { return status; }
-        const auto scl = pipeline.get_node("scl");
-        output = isp->get_outport(0);
-        input = scl->get_inport(0);
-        if (!output || !input) {
-            LOGD("Camera: ISP output[0] or SCL input[0] unavailable");
-            return hal::CONTROL_UNSUPPORTED;
-        }
-        status = pipeline.connect(output, input);
-        if (status != 0) {
-            LOGD("Camera: ISP -> SCL connection failed, status=%d", status);
-            return status;
-        }
-        status = create_node(hal::HW_TYPE_LINUX_FB, "fb");
-        if (status != 0) { return status; }
-        const auto fb = std::dynamic_pointer_cast<hal::hal_linux_fb>(pipeline.get_node("fb"));
-        if (!fb) {
-            LOGD("Camera: factory LINUX_FB does not implement hal_linux_fb");
-            return hal::CONTROL_UNSUPPORTED;
-        }
-        output = scl->get_outport(0);
-        input = fb->get_inport(0);
-        if (!output || !input) { return hal::CONTROL_UNSUPPORTED; }
-        // App 只描述显示链路；软件取帧、格式转换及显存操作由 adaptor/BSP 完成。
-        status = pipeline.connect(output, input);
-        if (status != 0) {
-            LOGD("Camera: SCL -> fb connection failed, status=%d", status);
-            return status;
-        }
-        return hal::CONTROL_OK;
-    };
-    const int status = prepare();
+            return request.connect("scl", 0, "fb", 0);
+        });
     if (status != 0) {
-        const int cleanup_status = releasePreview();
-        if (cleanup_status != 0) {
-            LOGD("Camera preparation cleanup failed, status=%d", cleanup_status);
-        }
+        // prepare 内部已经撤回本次操作；只反馈仍待重试的清理错误，不整图清理。
+        const int cleanup = m_pipeline->feature_cleanup_status("preview");
+        LOGD("Camera preparation failed, status=%d, cleanup=%d", status, cleanup);
         return status;
     }
     m_preview_prepared = true;
@@ -122,30 +75,21 @@ int camera::preparePreview()
 int camera::releasePreview()
 {
     m_preview_prepared = false;
-    if (!m_preview_pipeline) { return hal::CONTROL_OK; }
-    // clear_nodes 负责停止、拆链、节点反初始化及清空登记。
-    // 清理失败保留 pipeline，允许调用方重试，禁止再次 start。
-    int status = m_preview_pipeline->clear_nodes();
-    if (status != 0) { return status; }
-    status = m_preview_pipeline->deinit();
-    if (status != 0) { return status; }
-    m_preview_pipeline.reset();
-    return hal::CONTROL_OK;
+    return m_pipeline ? m_pipeline->release_feature("preview") : hal::CONTROL_OK;
 }
 
 int camera::startPreview()
 {
-    if (!m_preview_prepared || !m_preview_pipeline) { return hal::CONTROL_INVALID_STATE; }
-    const int status = m_preview_pipeline->start();
-    // 失败后底层可能已部分启停，要求先 release，不能继续按“已准备”启动。
+    if (!m_preview_prepared || !m_pipeline) { return hal::CONTROL_INVALID_STATE; }
+    const int status = m_pipeline->start_feature("preview");
     if (status != 0) { m_preview_prepared = false; }
     return status;
 }
 
 int camera::stopPreview()
 {
-    if (!m_preview_pipeline) { return hal::CONTROL_OK; }
-    const int status = m_preview_pipeline->stop();
+    if (!m_pipeline) { return hal::CONTROL_OK; }
+    const int status = m_pipeline->stop_feature("preview");
     if (status != 0) { m_preview_prepared = false; }
     return status;
 }

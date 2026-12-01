@@ -17,6 +17,13 @@ std::int8_t pipeline::stop_node(node& value)
 
 pipeline::~pipeline()
 {
+    // 先停止所有功能，再释放资源；不能在其他功能仍运行时逐个拆链。
+    for (const auto& feature : m_features) {
+        if (stop_feature(feature.first) != 0) { break; }
+    }
+    while (!m_features.empty()) {
+        if (release_feature_inner(m_features.begin()->first) != 0) { break; }
+    }
     // 正常路径应显式 clear_nodes，以便处理错误；析构只能尽力回收。
     clear_nodes();
     deinit();
@@ -24,6 +31,11 @@ pipeline::~pipeline()
 }
 
 std::int8_t pipeline::add_node(std::string name, std::shared_ptr<node> value)
+{
+    if (!m_features.empty()) { return CONTROL_INVALID_STATE; }
+    return add_node_inner(std::move(name), std::move(value));
+}
+std::int8_t pipeline::add_node_inner(std::string name, std::shared_ptr<node> value)
 {
     if (m_running || !m_cleanup_order.empty() || !value || name.empty() || m_nodes.count(name) || value->m_pipeline) {
         return CONTROL_INVALID_ARGUMENT;
@@ -34,6 +46,7 @@ std::int8_t pipeline::add_node(std::string name, std::shared_ptr<node> value)
 }
 std::int8_t pipeline::remove_node(std::string name)
 {
+    if (!m_features.empty()) { return CONTROL_INVALID_STATE; }
     auto it=m_nodes.find(name);
     if (m_initialized || !m_cleanup_order.empty() || it==m_nodes.end()) { return CONTROL_INVALID_STATE; }
     it->second->m_pipeline=nullptr;
@@ -64,13 +77,16 @@ std::vector<node*> pipeline::order() const
 }
 std::int8_t pipeline::init()
 {
+    if (!m_preparing_feature.empty() || m_releasing_resources || m_controlling_features) {
+        return CONTROL_INVALID_STATE;
+    }
     // 当前无额外系统资源；只管理 pipeline 自身的可用状态。
     m_initialized=true;
     return 0;
 }
 std::int8_t pipeline::deinit()
 {
-    if (m_running || !m_edges.empty()) { return CONTROL_INVALID_STATE; }
+    if (m_running || !m_edges.empty() || !m_features.empty()) { return CONTROL_INVALID_STATE; }
     m_initialized=false;
     return 0;
 }
@@ -91,6 +107,7 @@ std::int8_t pipeline::disconnect_all()
 }
 std::int8_t pipeline::clear_nodes()
 {
+    if (!m_features.empty()) { return CONTROL_INVALID_STATE; }
     // 拆链会改变拓扑；保存到成员中，失败重试仍沿用原顺序。
     if (m_cleanup_order.empty()) { m_cleanup_order=order(); }
     auto status=stop();
@@ -112,6 +129,12 @@ std::int8_t pipeline::clear_nodes()
 }
 std::int8_t pipeline::connect(hal_node_port_out* out, hal_node_port_in* in)
 {
+    if (!m_features.empty()) { return CONTROL_INVALID_STATE; }
+    return connect_inner(out, in);
+}
+std::int8_t pipeline::connect_inner(hal_node_port_out* out, hal_node_port_in* in,
+                                   const std::string& feature)
+{
     if (!m_initialized || m_running || !m_cleanup_order.empty()) { return CONTROL_INVALID_STATE; }
     if (!out || !in || !out->owner() || !in->owner() ||
         out->owner()->get_outport(out->index())!=out ||
@@ -122,13 +145,27 @@ std::int8_t pipeline::connect(hal_node_port_out* out, hal_node_port_in* in)
         if (e.in==in) { return CONTROL_INVALID_ARGUMENT; }
     }
     // 先验证拓扑，再执行底层绑定；失败不留下逻辑连接。
-    m_edges.push_back({out,in});
-    if (order().size()!=m_nodes.size()) { m_edges.pop_back(); return CONTROL_INVALID_ARGUMENT; }
+    edge connection{out, in, {}};
+    if (!feature.empty()) { connection.users.insert(feature); }
+    m_edges.push_back(std::move(connection));
+    try {
+        if (order().size()!=m_nodes.size()) { m_edges.pop_back(); return CONTROL_INVALID_ARGUMENT; }
+    } catch (...) {
+        // 尚未触及底层绑定，撤回临时拓扑即可。
+        m_edges.pop_back();
+        throw;
+    }
+    // 功能归属在调用 BSP 前已登记；若 BSP 抛异常，保留边供 prepare 回退断开。
     auto status=out->owner()->connect_next(*in->owner(),out->index(),in->index());
     if (status!=0) { m_edges.pop_back(); }
     return status;
 }
 std::int8_t pipeline::disconnect(hal_node_port_out* out, hal_node_port_in* in)
+{
+    if (!m_features.empty()) { return CONTROL_INVALID_STATE; }
+    return disconnect_inner(out, in);
+}
+std::int8_t pipeline::disconnect_inner(hal_node_port_out* out, hal_node_port_in* in)
 {
     if (m_running) { return CONTROL_INVALID_STATE; }
     auto it=std::find_if(m_edges.begin(),m_edges.end(),[&](const edge& e){return e.out==out && e.in==in;});
@@ -139,6 +176,7 @@ std::int8_t pipeline::disconnect(hal_node_port_out* out, hal_node_port_in* in)
 }
 std::int8_t pipeline::start()
 {
+    if (!m_features.empty()) { return CONTROL_INVALID_STATE; }
     if (!m_cleanup_order.empty()) { return CONTROL_INVALID_STATE; }
     if (m_running) { return 0; }
     if (!m_initialized) { return CONTROL_INVALID_STATE; }
@@ -161,6 +199,7 @@ std::int8_t pipeline::start()
 }
 std::int8_t pipeline::stop()
 {
+    if (!m_features.empty()) { return CONTROL_INVALID_STATE; }
     // 上游先退出并 join；下游随后排空队列。
     const auto nodes=m_cleanup_order.empty() ? order() : m_cleanup_order;
     for (auto* value:nodes) {

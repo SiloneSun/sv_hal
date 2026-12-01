@@ -163,21 +163,21 @@ int main()
     factory.events.clear();
     check(camera.deinit() == 0, "deinit running camera");
     check(factory.events == std::vector<std::string>{"stop sensor", "stop isp", "stop scl", "stop fb",
-              "disconnect scl", "disconnect isp", "disconnect sensor", "deinit fb",
-              "deinit scl", "deinit isp", "deinit sensor"}, "cleanup must stop, disconnect and release downstream first");
+              "disconnect scl", "deinit fb", "disconnect isp", "deinit scl",
+              "disconnect sensor", "deinit isp", "deinit sensor"}, "cleanup must stop, disconnect and release downstream first");
     factory.events.clear();
     check(camera.deinit() == 0 && camera.stop() == 0 && factory.events.empty(), "empty cleanup is idempotent");
     factory.fail_isp = true;
     check(camera.init() != 0, "propagate ISP init failure");
     check(factory.events == std::vector<std::string>{"init sensor", "init isp", "deinit isp",
-              "stop sensor", "deinit sensor"}, "release initialized Sensor after ISP init failure");
+              "deinit sensor"}, "release initialized Sensor after ISP init failure");
     check(camera.start() == hal::CONTROL_INVALID_STATE, "failed init must prevent start");
     factory.fail_isp = false;
     factory.fail_scl = true;
     factory.events.clear();
     check(camera.init() != 0, "propagate SCL init failure");
     check(factory.events == std::vector<std::string>{"init sensor", "init isp", "connect sensor",
-              "init scl", "deinit scl", "stop sensor", "stop isp", "disconnect sensor",
+              "init scl", "deinit scl", "disconnect sensor",
               "deinit isp", "deinit sensor"}, "release upstream chain after SCL init failure");
     check(camera.start() == hal::CONTROL_INVALID_STATE, "failed SCL init must prevent start");
     factory.fail_scl = false;
@@ -185,8 +185,8 @@ int main()
     factory.events.clear();
     check(camera.init() != 0, "propagate fb init failure");
     check(factory.events == std::vector<std::string>{"init sensor", "init isp", "connect sensor",
-              "init scl", "connect isp", "init fb", "deinit fb", "stop sensor", "stop isp",
-              "stop scl", "disconnect isp", "disconnect sensor", "deinit scl", "deinit isp",
+              "init scl", "connect isp", "init fb", "deinit fb", "disconnect isp", "deinit scl",
+              "disconnect sensor", "deinit isp",
               "deinit sensor"}, "release complete upstream chain after fb init failure");
     factory.fail_fb = false;
     check(camera.init() == 0 && camera.start() == 0 && camera.deinit() == 0,

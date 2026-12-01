@@ -69,6 +69,7 @@ if(BUILD_TESTING AND HAL_PLATFORM STREQUAL "test")
         bsp/test/isp.cpp
         hal/hal_base_node.cpp
         hal/hal_pipeline.cpp
+        hal/hal_pipeline_resources.cpp
         hal_adaptor/test/test_sensor.cpp
         bsp/test/color_sensor.cpp
         bsp/test/node.cpp
@@ -112,6 +113,7 @@ if(BUILD_TESTING)
         hal/hal_node_factory.cpp
         hal/hal_base_node.cpp
         hal/hal_pipeline.cpp
+        hal/hal_pipeline_resources.cpp
     )
     target_include_directories(camera_lifecycle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME camera_lifecycle COMMAND camera_lifecycle_test)
@@ -127,7 +129,17 @@ if(BUILD_TESTING)
         tests/pipeline_lifecycle_test.cpp
         hal/hal_base_node.cpp
         hal/hal_pipeline.cpp
+        hal/hal_pipeline_resources.cpp
     )
     target_include_directories(pipeline_lifecycle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME pipeline_lifecycle COMMAND pipeline_lifecycle_test)
+
+    add_executable(pipeline_resource_test
+        tests/pipeline_resource_test.cpp
+        hal/hal_base_node.cpp
+        hal/hal_pipeline.cpp
+        hal/hal_pipeline_resources.cpp
+    )
+    target_include_directories(pipeline_resource_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME pipeline_resource COMMAND pipeline_resource_test)
 endif()
