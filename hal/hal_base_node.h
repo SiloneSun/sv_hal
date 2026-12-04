@@ -1,5 +1,6 @@
 #ifndef HAL_BASE_NODE_H
 #define HAL_BASE_NODE_H
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -42,7 +43,8 @@ private:
     friend class pipeline;
     friend class hal_node_port_in;
     friend class hal_node_port_out;
-    pipeline* m_pipeline = nullptr;
+    // 不同 pipeline 并发登记同一实例时，只有一个可以取得归属。
+    std::atomic<pipeline*> m_pipeline{nullptr};
     std::vector<std::unique_ptr<hal_node_port_in>> m_inputs;
     std::vector<std::unique_ptr<hal_node_port_out>> m_outputs;
 };

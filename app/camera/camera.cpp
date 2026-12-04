@@ -39,27 +39,8 @@ int camera::preparePreview()
         if (status != 0) { m_pipeline.reset(); return status; }
     }
     const int status = m_pipeline->prepare_feature("preview",
-        [&](hal::pipeline::resource_request& request) -> std::int8_t {
-            const auto acquire = [&](hal::HW_TYPE type, const char* name) {
-                return request.acquire_node(name, [&] { return m_factory.create_hal_adaptor(type); });
-            };
-            // 先初始化 Sensor，再初始化 ISP；连接上游后，下游才能取得媒体信息。
-            auto result = acquire(hal::HW_TYPE_SENSOR, "sensor");
-            if (result != 0) { return result; }
-            result = acquire(hal::HW_TYPE_ISP, "isp");
-            if (result != 0) { return result; }
-            result = request.connect("sensor", 0, "isp", 0);
-            if (result != 0) { return result; }
-            result = acquire(hal::HW_TYPE_SCL, "scl");
-            if (result != 0) { return result; }
-            result = request.connect("isp", 0, "scl", 0);
-            if (result != 0) { return result; }
-            result = acquire(hal::HW_TYPE_LINUX_FB, "fb");
-            if (result != 0) { return result; }
-            if (!std::dynamic_pointer_cast<hal::hal_linux_fb>(m_pipeline->get_node("fb"))) {
-                return hal::CONTROL_UNSUPPORTED;
-            }
-            return request.connect("scl", 0, "fb", 0);
+        [this](hal::pipeline::resource_request& request) {
+            return preparePreviewResources(request);
         });
     if (status != 0) {
         // prepare 内部已经撤回本次操作；只反馈仍待重试的清理错误，不整图清理。
@@ -70,6 +51,36 @@ int camera::preparePreview()
     m_preview_prepared = true;
     LOGD("Camera: Sensor -> ISP -> SCL -> fb prepared (not streaming)");
     return hal::CONTROL_OK;
+}
+
+std::int8_t camera::acquirePreviewNode(hal::pipeline::resource_request& request,
+                                     hal::HW_TYPE type, const char* name)
+{
+    // 回调只转发具名工厂接口；复用已有节点时不会再次创建。
+    return request.acquire_node(name, [this, type] {
+        return m_factory.create_hal_adaptor(type);
+    });
+}
+
+std::int8_t camera::preparePreviewResources(hal::pipeline::resource_request& request)
+{
+    // 先初始化 Sensor，再初始化 ISP；连接上游后，下游才能取得媒体信息。
+    auto status = acquirePreviewNode(request, hal::HW_TYPE_SENSOR, "sensor");
+    if (status != 0) { return status; }
+    status = acquirePreviewNode(request, hal::HW_TYPE_ISP, "isp");
+    if (status != 0) { return status; }
+    status = request.connect("sensor", 0, "isp", 0);
+    if (status != 0) { return status; }
+    status = acquirePreviewNode(request, hal::HW_TYPE_SCL, "scl");
+    if (status != 0) { return status; }
+    status = request.connect("isp", 0, "scl", 0);
+    if (status != 0) { return status; }
+    status = acquirePreviewNode(request, hal::HW_TYPE_LINUX_FB, "fb");
+    if (status != 0) { return status; }
+    if (!std::dynamic_pointer_cast<hal::hal_linux_fb>(m_pipeline->get_node("fb"))) {
+        return hal::CONTROL_UNSUPPORTED;
+    }
+    return request.connect("scl", 0, "fb", 0);
 }
 
 int camera::releasePreview()

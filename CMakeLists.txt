@@ -116,6 +116,7 @@ if(BUILD_TESTING)
         hal/hal_pipeline_resources.cpp
     )
     target_include_directories(camera_lifecycle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(camera_lifecycle_test PRIVATE Threads::Threads)
     add_test(NAME camera_lifecycle COMMAND camera_lifecycle_test)
 
     add_executable(port_media_info_test
@@ -132,6 +133,7 @@ if(BUILD_TESTING)
         hal/hal_pipeline_resources.cpp
     )
     target_include_directories(pipeline_lifecycle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(pipeline_lifecycle_test PRIVATE Threads::Threads)
     add_test(NAME pipeline_lifecycle COMMAND pipeline_lifecycle_test)
 
     add_executable(pipeline_resource_test
@@ -141,5 +143,17 @@ if(BUILD_TESTING)
         hal/hal_pipeline_resources.cpp
     )
     target_include_directories(pipeline_resource_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(pipeline_resource_test PRIVATE Threads::Threads)
     add_test(NAME pipeline_resource COMMAND pipeline_resource_test)
+
+    add_executable(pipeline_concurrency_test
+        tests/pipeline_concurrency_test.cpp
+        hal/hal_base_node.cpp
+        hal/hal_pipeline.cpp
+        hal/hal_pipeline_resources.cpp
+    )
+    target_include_directories(pipeline_concurrency_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(pipeline_concurrency_test PRIVATE Threads::Threads)
+    add_test(NAME pipeline_concurrency COMMAND pipeline_concurrency_test)
+    set_tests_properties(pipeline_concurrency PROPERTIES TIMEOUT 10)
 endif()

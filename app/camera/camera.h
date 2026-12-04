@@ -2,10 +2,11 @@
 #define SX_APP_CAMERA_H
 
 #include <memory>
+#include "hal/hal_pipeline.h"
+#include "hal/hardware_type.h"
 
 namespace hal {
 class node_factory;
-class pipeline;
 }
 
 namespace sx_app {
@@ -29,6 +30,11 @@ public:
     int releasePreview();
 
 private:
+    // 固定业务步骤使用具名函数，便于追查调用关系、设置断点及增加日志。
+    std::int8_t preparePreviewResources(hal::pipeline::resource_request& request);
+    std::int8_t acquirePreviewNode(hal::pipeline::resource_request& request,
+                                 hal::HW_TYPE type, const char* name);
+
     // 外部提供并持有工厂，其生命周期必须覆盖 camera。
     hal::node_factory& m_factory;
     // 相机各功能共用；预览仅持有自己的资源、运行申请。

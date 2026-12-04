@@ -2,14 +2,18 @@
 #define HAL_PIPELINE_H
 #include "hal_base_node.h"
 #include "hal_pipeline_backend.h"
+#include <atomic>
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 namespace hal {
-// 控制操作由调用方串行执行；不转发数据，不管理图像缓冲。
+// 控制操作互斥，冲突/重入返回 WOULD_BLOCK；查询保护内部状态。
+// 不转发数据，不管理图像缓冲。对象销毁前调用方仍须结束所有并发访问。
 class pipeline {
 public:
     pipeline() = default;
@@ -45,7 +49,8 @@ public:
     std::int8_t disconnect(hal_node_port_out* out, hal_node_port_in* in);
 
     // 按功能准备资源。创建回调返回未 init 的节点，仅节点首次申请时调用。
-    // 回调同步执行且不得重入控制接口；节点名称代表配置一致的同一资源。
+    // 回调同步执行；控制重入返回忙。request 仅限本次回调所在的线程及作用域。
+    // 节点名称代表配置一致的同一资源。
     // 任一步请求失败都会自动撤回本次准备，不能以回调最终返回 0 掩盖错误。
     // 返回准备原始错误；失败后还须查询 feature_cleanup_status，检查内部撤回是否完成。
     using node_creator = std::function<std::shared_ptr<node>()>;
@@ -63,6 +68,7 @@ public:
         pipeline& m_owner;
         std::string m_feature;
         std::int8_t m_status = CONTROL_OK;
+        bool m_in_request = false;
     };
     std::int8_t prepare_feature(std::string feature,
                                const std::function<std::int8_t(resource_request&)>& prepare);
@@ -78,7 +84,37 @@ public:
     // 运行时不改图；release 先停止自身，有其他运行使用者时返回 WOULD_BLOCK。
     // 与旧 add_node/connect/clear_nodes/整图启停接口禁止混用。
 private:
-    std::int8_t add_node_inner(std::string name, std::shared_ptr<node> value);
+    // 公开控制入口先抢占控制权，再锁状态；内部函数不重复获取控制锁。
+    class control_lock {
+    public:
+        explicit control_lock(pipeline& owner)
+            : m_owner(owner), m_acquired(!owner.m_control_active.exchange(true)) {
+            if (m_acquired) {
+                try { state = std::unique_lock<std::mutex>(owner.m_state_mutex); }
+                catch (...) { owner.m_control_active.store(false); throw; }
+            }
+        }
+        ~control_lock() {
+            if (m_acquired) { state.unlock(); m_owner.m_control_active.store(false); }
+        }
+        bool owns_lock() const { return m_acquired; }
+    private:
+        pipeline& m_owner;
+        bool m_acquired;
+        std::unique_lock<std::mutex> state;
+    };
+    // 调用方必须已持状态锁和控制权；外部代码可查询，但不能交叉修改 pipeline。
+    class external_call {
+    public:
+        explicit external_call(pipeline& owner) : m_owner(owner) { m_owner.m_state_mutex.unlock(); }
+        ~external_call() { m_owner.m_state_mutex.lock(); }
+        external_call(const external_call&) = delete;
+        external_call& operator=(const external_call&) = delete;
+    private:
+        pipeline& m_owner;
+    };
+    std::int8_t stop_inner();
+    std::int8_t add_node_inner(std::string name, std::shared_ptr<node> value, bool reserved = false);
     std::int8_t connect_inner(hal_node_port_out* out, hal_node_port_in* in,
                               const std::string& feature = {});
     std::int8_t disconnect_inner(hal_node_port_out* out, hal_node_port_in* in);
@@ -122,6 +158,7 @@ private:
     std::map<node*, std::set<std::string>> m_node_runners;
     // 非空期间只允许当前 resource_request 发起申请，阻止回调重入控制操作。
     std::string m_preparing_feature;
+    std::thread::id m_preparing_thread;
     bool m_releasing_resources = false;
     bool m_controlling_features = false;
     // 整组清理失败时保留原拓扑顺序，禁止再添加节点或启动。
@@ -129,6 +166,8 @@ private:
     std::unique_ptr<pipeline_backend> m_backend;
     bool m_initialized = false;
     bool m_running = false;
+    std::atomic<bool> m_control_active{false};
+    mutable std::mutex m_state_mutex;
 };
 }
 #endif

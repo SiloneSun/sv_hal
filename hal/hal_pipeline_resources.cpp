@@ -6,9 +6,17 @@ namespace hal {
 std::int8_t pipeline::resource_request::acquire_node(const std::string& name,
                                                    const node_creator& create)
 {
+    std::lock_guard<std::mutex> lock(m_owner.m_state_mutex);
+    if (m_owner.m_preparing_thread != std::this_thread::get_id()) { return CONTROL_INVALID_STATE; }
+    if (m_in_request) { m_status = CONTROL_INVALID_STATE; return m_status; }
     if (m_status == CONTROL_OK) {
-        try { m_status = m_owner.acquire_feature_node(m_feature, name, create); }
-        catch (...) { m_status = CONTROL_INVALID_STATE; throw; }
+        m_in_request = true;
+        try {
+            auto status = m_owner.acquire_feature_node(m_feature, name, create);
+            if (m_status == CONTROL_OK) { m_status = status; }
+        }
+        catch (...) { m_in_request = false; m_status = CONTROL_INVALID_STATE; throw; }
+        m_in_request = false;
     }
     return m_status;
 }
@@ -16,9 +24,17 @@ std::int8_t pipeline::resource_request::acquire_node(const std::string& name,
 std::int8_t pipeline::resource_request::connect(const std::string& upstream, std::uint32_t output,
                                               const std::string& downstream, std::uint32_t input)
 {
+    std::lock_guard<std::mutex> lock(m_owner.m_state_mutex);
+    if (m_owner.m_preparing_thread != std::this_thread::get_id()) { return CONTROL_INVALID_STATE; }
+    if (m_in_request) { m_status = CONTROL_INVALID_STATE; return m_status; }
     if (m_status == CONTROL_OK) {
-        try { m_status = m_owner.acquire_feature_connection(m_feature, upstream, output, downstream, input); }
-        catch (...) { m_status = CONTROL_INVALID_STATE; throw; }
+        m_in_request = true;
+        try {
+            auto status = m_owner.acquire_feature_connection(m_feature, upstream, output, downstream, input);
+            if (m_status == CONTROL_OK) { m_status = status; }
+        }
+        catch (...) { m_in_request = false; m_status = CONTROL_INVALID_STATE; throw; }
+        m_in_request = false;
     }
     return m_status;
 }
@@ -26,6 +42,8 @@ std::int8_t pipeline::resource_request::connect(const std::string& upstream, std
 std::int8_t pipeline::prepare_feature(
     std::string feature, const std::function<std::int8_t(resource_request&)>& prepare)
 {
+    control_lock lock(*this);
+    if (!lock.owns_lock()) { return CONTROL_WOULD_BLOCK; }
     if (feature.empty() || !prepare) { return CONTROL_INVALID_ARGUMENT; }
     if (!m_initialized || m_running || !m_cleanup_order.empty() || !m_preparing_feature.empty() ||
         m_releasing_resources || m_controlling_features ||
@@ -42,13 +60,16 @@ std::int8_t pipeline::prepare_feature(
     std::int8_t status = CONTROL_OK;
     try {
         m_preparing_feature = feature;
-        status = prepare(request);
+        m_preparing_thread = std::this_thread::get_id();
+        { external_call unlocked(*this); status = prepare(request); }
     } catch (...) {
         m_preparing_feature.clear();
+        m_preparing_thread = {};
         release_feature_inner(feature);
         throw;
     }
     m_preparing_feature.clear();
+    m_preparing_thread = {};
     if (request.m_status != CONTROL_OK) { status = request.m_status; }
     if (status != CONTROL_OK) {
         // 返回准备原始错误；回退错误单独保存在 feature_cleanup_status 中。
@@ -75,18 +96,25 @@ std::int8_t pipeline::acquire_feature_node(const std::string& feature, const std
         return CONTROL_OK;
     }
 
-    auto value = create();
+    std::shared_ptr<node> value;
+    { external_call unlocked(*this); value = create(); }
     if (!value) { return CONTROL_UNSUPPORTED; }
     // 创建回调必须返回未登记、未初始化的实例，不得接管其他 pipeline 的节点。
-    if (value->m_pipeline) { return CONTROL_INVALID_ARGUMENT; }
+    pipeline* expected = nullptr;
+    if (!value->m_pipeline.compare_exchange_strong(expected, this)) {
+        external_call unlocked(*this);
+        value.reset();
+        return CONTROL_INVALID_ARGUMENT;
+    }
     resources.pending_node = value;
-    auto status = value->init();
+    std::int8_t status;
+    { external_call unlocked(*this); status = value->init(); }
     if (status != CONTROL_OK) { return status; }
     // 在登记前记录申请；add_node_inner 不成功时由 pending_node 回收对象。
     resources.actions.push_back({name, nullptr, nullptr});
     try {
         m_node_users.emplace(name, std::set<std::string>{feature});
-        status = add_node_inner(name, value);
+        status = add_node_inner(name, value, true);
     } catch (...) {
         m_node_users.erase(name);
         resources.actions.pop_back();
@@ -143,12 +171,16 @@ std::int8_t pipeline::acquire_feature_connection(const std::string& feature,
 
 std::int8_t pipeline::release_feature(std::string feature)
 {
+    control_lock lock(*this);
+    if (!lock.owns_lock()) { return CONTROL_WOULD_BLOCK; }
     if (feature.empty()) { return CONTROL_INVALID_ARGUMENT; }
     if (m_running || !m_preparing_feature.empty() || !m_cleanup_order.empty() || m_releasing_resources ||
         m_controlling_features) {
         return CONTROL_INVALID_STATE;
     }
-    auto status = stop_feature(feature);
+    m_controlling_features = true;
+    auto status = stop_feature_inner(feature);
+    m_controlling_features = false;
     if (status != CONTROL_OK) { return status; }
     return release_feature_inner(feature);
 }
@@ -169,10 +201,16 @@ std::int8_t pipeline::release_feature_inner(const std::string& feature)
     resources.prepared = false;
     resources.cleanup_status = CONTROL_OK;
     if (resources.pending_node) {
-        try { resources.cleanup_status = resources.pending_node->deinit(); }
+        try {
+            std::int8_t status;
+            { external_call unlocked(*this); status = resources.pending_node->deinit(); }
+            resources.cleanup_status = status;
+        }
         catch (...) { resources.cleanup_status = CONTROL_INVALID_STATE; }
         if (resources.cleanup_status != CONTROL_OK) { return resources.cleanup_status; }
-        resources.pending_node.reset();
+        resources.pending_node->m_pipeline = nullptr;
+        auto retired = std::move(resources.pending_node);
+        { external_call unlocked(*this); retired.reset(); }
     }
 
     // 反向撤回成功操作。申请端点总在连接之前，所以相关边先于最后节点申请释放。
@@ -192,13 +230,19 @@ std::int8_t pipeline::release_feature_inner(const std::string& feature)
                 });
                 if (connected) { resources.cleanup_status = CONTROL_INVALID_STATE; }
                 else {
-                    try { resources.cleanup_status = value->second->deinit(); }
+                    try {
+                        std::int8_t status;
+                        { external_call unlocked(*this); status = value->second->deinit(); }
+                        resources.cleanup_status = status;
+                    }
                     catch (...) { resources.cleanup_status = CONTROL_INVALID_STATE; }
                 }
                 if (resources.cleanup_status != CONTROL_OK) { return resources.cleanup_status; }
-                value->second->m_pipeline = nullptr;
+                auto retired = std::move(value->second);
+                retired->m_pipeline = nullptr;
                 m_nodes.erase(value);
                 m_node_users.erase(users);
+                { external_call unlocked(*this); retired.reset(); }
             } else {
                 users->second.erase(feature);
             }
@@ -227,12 +271,14 @@ std::int8_t pipeline::release_feature_inner(const std::string& feature)
 
 std::int8_t pipeline::feature_cleanup_status(const std::string& feature) const
 {
+    std::lock_guard<std::mutex> lock(m_state_mutex);
     const auto found = m_features.find(feature);
     return found == m_features.end() ? CONTROL_OK : found->second.cleanup_status;
 }
 
 std::size_t pipeline::node_reference_count(const std::string& name) const
 {
+    std::lock_guard<std::mutex> lock(m_state_mutex);
     const auto found = m_node_users.find(name);
     return found == m_node_users.end() ? 0 : found->second.size();
 }
@@ -240,6 +286,7 @@ std::size_t pipeline::node_reference_count(const std::string& name) const
 std::size_t pipeline::connection_reference_count(const std::string& upstream, std::uint32_t output,
                                                 const std::string& downstream, std::uint32_t input) const
 {
+    std::lock_guard<std::mutex> lock(m_state_mutex);
     const auto source = m_nodes.find(upstream), destination = m_nodes.find(downstream);
     if (source == m_nodes.end() || destination == m_nodes.end()) { return 0; }
     const auto* out = source->second->get_outport(output);
@@ -257,6 +304,7 @@ bool pipeline::has_feature_runners() const
 
 std::size_t pipeline::node_running_count(const std::string& name) const
 {
+    std::lock_guard<std::mutex> lock(m_state_mutex);
     const auto value = m_nodes.find(name);
     if (value == m_nodes.end()) { return 0; }
     const auto users = m_node_runners.find(value->second.get());
@@ -265,6 +313,8 @@ std::size_t pipeline::node_running_count(const std::string& name) const
 
 std::int8_t pipeline::start_feature(std::string feature)
 {
+    control_lock lock(*this);
+    if (!lock.owns_lock()) { return CONTROL_WOULD_BLOCK; }
     if (!m_initialized || m_running || !m_cleanup_order.empty() || !m_preparing_feature.empty() ||
         m_releasing_resources || m_controlling_features) { return CONTROL_INVALID_STATE; }
     auto entry = m_features.find(feature);
@@ -320,6 +370,8 @@ std::int8_t pipeline::start_feature(std::string feature)
 
 std::int8_t pipeline::stop_feature(std::string feature)
 {
+    control_lock lock(*this);
+    if (!lock.owns_lock()) { return CONTROL_WOULD_BLOCK; }
     if (feature.empty()) { return CONTROL_INVALID_ARGUMENT; }
     if (m_running || !m_preparing_feature.empty() || !m_cleanup_order.empty() ||
         m_releasing_resources || m_controlling_features) { return CONTROL_INVALID_STATE; }
