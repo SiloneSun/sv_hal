@@ -15,11 +15,17 @@ class sv_scl;
 
 namespace hal_adaptor {
 // ISP realtime0 使用三个 HWSCL，分别对应输出口 0/1/2。
-// 只配置首版使用的输出口 0，其他输出口暂不提供媒体信息或下游绑定。
+// 三个输出口独立缩放和裁切，口 0 用于预览，口 1 用于录像。
 class sigma_308_scl final : public hal::hal_scl, public sigma_308_endpoint {
 public:
     sigma_308_scl(std::uint32_t width, std::uint32_t height);
     ~sigma_308_scl() override;
+    std::int32_t get_output_capabilities(
+        std::uint32_t port, hal::scl_output_capabilities& capabilities) const override;
+    std::int32_t get_output_config(
+        std::uint32_t port, hal::scl_output_config& config) const override;
+    std::int32_t set_output_config(
+        std::uint32_t port, const hal::scl_output_config& config) override;
     std::int8_t init() override;
     std::int8_t deinit() override;
     std::int8_t start() override;

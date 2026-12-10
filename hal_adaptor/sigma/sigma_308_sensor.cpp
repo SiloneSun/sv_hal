@@ -1,9 +1,67 @@
 #include "sigma_308_sensor.h"
 #include "sigma_308_element_control.h"
+#include "bsp/308g/sensor_modes.h"
 #include "sv_vif.h"
+#include <algorithm>
 #include <utility>
 
 namespace hal_adaptor {
+
+std::int32_t sigma_308_sensor::get_supported_modes(std::vector<hal::sensor_mode>& modes) const
+{
+    std::lock_guard<std::mutex> lock(m_state_mutex);
+    std::vector<bsp_308g::sensor_mode> platform_modes;
+    if (!bsp_308g::query_sensor_modes(0, platform_modes)) { return hal::CONTROL_INVALID_STATE; }
+    std::vector<hal::sensor_mode> result;
+    for (const auto& value : platform_modes) {
+        // 同规格的 SDK 变体只向 HAL 报告一次；设置时按 SDK 顺序选择首项。
+        const auto duplicate = std::any_of(result.begin(), result.end(), [&](const hal::sensor_mode& mode) {
+            return mode.width == value.width && mode.height == value.height && mode.fps_num == value.fps;
+        });
+        if (!duplicate) { result.push_back({value.width, value.height, value.fps, 1}); }
+    }
+    modes = std::move(result);
+    return hal::CONTROL_OK;
+}
+
+std::int32_t sigma_308_sensor::set_mode(const hal::sensor_mode& mode)
+{
+    std::lock_guard<std::mutex> lock(m_state_mutex);
+    if (m_bsp || m_running) { return hal::CONTROL_INVALID_STATE; }
+    if (!mode.width || !mode.height || !mode.fps_num || !mode.fps_den) {
+        return hal::CONTROL_INVALID_ARGUMENT;
+    }
+    std::vector<bsp_308g::sensor_mode> modes;
+    if (!bsp_308g::query_sensor_modes(0, modes)) { return hal::CONTROL_INVALID_STATE; }
+    for (const auto& candidate : modes) {
+        if (candidate.width == mode.width && candidate.height == mode.height &&
+            std::uint64_t(candidate.fps) * mode.fps_den == mode.fps_num) {
+            m_resolution_index = candidate.index;
+            m_fps = candidate.fps;
+            return hal::CONTROL_OK;
+        }
+    }
+    return hal::CONTROL_UNSUPPORTED;
+}
+
+std::int32_t sigma_308_sensor::query_selected_mode(hal::sensor_mode& mode) const
+{
+    std::vector<bsp_308g::sensor_mode> modes;
+    if (!bsp_308g::query_sensor_modes(0, modes)) { return hal::CONTROL_INVALID_STATE; }
+    for (const auto& value : modes) {
+        if (value.index == m_resolution_index && value.fps == m_fps) {
+            mode = {value.width, value.height, value.fps, 1};
+            return hal::CONTROL_OK;
+        }
+    }
+    return hal::CONTROL_UNSUPPORTED;
+}
+
+std::int32_t sigma_308_sensor::get_mode(hal::sensor_mode& mode) const
+{
+    std::lock_guard<std::mutex> lock(m_state_mutex);
+    return query_selected_mode(mode);
+}
 
 sigma_308_sensor::~sigma_308_sensor()
 {
@@ -12,16 +70,21 @@ sigma_308_sensor::~sigma_308_sensor()
 
 std::int8_t sigma_308_sensor::init()
 {
+    std::lock_guard<std::mutex> lock(m_state_mutex);
     if (m_bsp) { return hal::CONTROL_OK; }
+    hal::sensor_mode selected;
+    const auto queried = query_selected_mode(selected);
+    if (queried != hal::CONTROL_OK) { return static_cast<std::int8_t>(queried); }
 
     // get_instance 已完成 VIF 初始化，不能再次调用 init()。
-    auto vif = sv::sv_vif::get_instance("hal308_vif", {0}, 0, true, 4);
+    auto vif = sv::sv_vif::get_instance("hal308_vif", {0}, 0, true,
+                                         static_cast<int>(m_resolution_index));
     if (!vif) {
         LOGD("308G sensor: failed to create VIF");
         return hal::CONTROL_INVALID_STATE;
     }
-    if (!vif->set_fps(30)) {
-        LOGD("308G sensor: failed to set 30fps");
+    if (!vif->set_fps(static_cast<int>(m_fps))) {
+        LOGD("308G sensor: failed to set fps=%u", m_fps);
         return hal::CONTROL_INVALID_STATE;
     }
     auto port = vif->get_outport(0);
@@ -29,13 +92,24 @@ std::int8_t sigma_308_sensor::init()
         LOGD("308G sensor: failed to configure VIF output depth");
         return hal::CONTROL_INVALID_STATE;
     }
+    const auto media = port->get_mediainfo();
+    if (vif->get_cur_resolution_idx() != static_cast<int>(m_resolution_index) ||
+        !media || media->v.rc.w != static_cast<int>(selected.width) ||
+        media->v.rc.h != static_cast<int>(selected.height) ||
+        port->get_fps() != static_cast<int>(m_fps)) {
+        LOGD("308G sensor: VIF metadata does not match selected mode");
+        return hal::CONTROL_INVALID_STATE;
+    }
     m_bsp = std::move(vif);
+    LOGD("308G sensor: selected mode=%u, %ux%u, fps=%u", m_resolution_index,
+         selected.width, selected.height, m_fps);
     return hal::CONTROL_OK;
 }
 
 std::int8_t sigma_308_sensor::deinit()
 {
-    if (m_running) { return hal::CONTROL_INVALID_STATE; }
+    std::lock_guard<std::mutex> lock(m_state_mutex);
+    if (m_running || !m_connections.empty()) { return hal::CONTROL_INVALID_STATE; }
     if (!m_bsp) { return hal::CONTROL_OK; }
     const auto port = m_bsp->get_outport(0);
     if (port && port->is_connected()) { return hal::CONTROL_INVALID_STATE; }
@@ -46,37 +120,74 @@ std::int8_t sigma_308_sensor::deinit()
 
 std::int8_t sigma_308_sensor::start()
 {
-    if (!m_bsp) { return hal::CONTROL_INVALID_STATE; }
-    if (m_running) { return hal::CONTROL_OK; }
-    sigma_308_start_element(m_bsp);
-    // 仅记录启停调用状态；底层 sv_graph 不透传虚函数的执行结果。
-    m_running = true;
-    return hal::CONTROL_OK;
+    std::lock_guard<std::mutex> lock(m_state_mutex);
+    return start_inner(nullptr);
 }
 
 std::int8_t sigma_308_sensor::stop()
 {
-    if (!m_running) { return hal::CONTROL_OK; }
-    sigma_308_stop_element(m_bsp);
-    m_running = false;
-    return hal::CONTROL_OK;
+    std::lock_guard<std::mutex> lock(m_state_mutex);
+    return stop_inner(nullptr);
 }
 
-// pipeline backend 路径：使用 pipeline 自己持有的执行工具。
 std::int8_t sigma_308_sensor::start_with(sigma_308_element_control& control)
 {
-    if (!m_bsp) { return hal::CONTROL_INVALID_STATE; }
-    if (m_running) { return hal::CONTROL_OK; }
-    control.start_one(m_bsp);
-    m_running = true;
-    return hal::CONTROL_OK;
+    std::lock_guard<std::mutex> lock(m_state_mutex);
+    return start_inner(&control);
 }
 
 std::int8_t sigma_308_sensor::stop_with(sigma_308_element_control& control)
 {
+    std::lock_guard<std::mutex> lock(m_state_mutex);
+    return stop_inner(&control);
+}
+
+std::int8_t sigma_308_sensor::start_inner(sigma_308_element_control* control)
+{
+    if (!m_bsp || m_connections.empty()) { return hal::CONTROL_INVALID_STATE; }
+    if (m_running) { return hal::CONTROL_OK; }
+    try {
+        for (const auto& connection : m_connections) {
+            const auto input = connection.target.element->get_inport(connection.target.port);
+            if (input && input->m_connect_port.lock() == m_bsp->get_outport(0)) { continue; }
+            if (!input || input->is_connected() ||
+                !m_bsp->connect_next(connection.target.element, 0, connection.target.port,
+                                     connection.target.bind_type)) {
+                // connect 可能已使能输出。先让原 VIF 进入 started 状态，
+                // 才能复用它带 m_started 检查的 stop 来关闭源头。
+                enable_source(control);
+                stop_inner(control);
+                return hal::CONTROL_INVALID_STATE;
+            }
+        }
+    } catch (...) {
+        enable_source(control);
+        stop_inner(control);
+        throw;
+    }
+    // 首次由 connect 配置/使能输出，再调用原 start；再次启动时复用绑定，
+    // 由 VIF 自己恢复此前 stop 关闭的输出，不让 ISP 操作上游硬件。
+    enable_source(control);
+    // sv_graph 不透传 VIF start/stop 的硬件错误，沿用原库日志反馈。
+    return hal::CONTROL_OK;
+}
+
+void sigma_308_sensor::enable_source(sigma_308_element_control* control)
+{
+    if (control) { control->start_one(m_bsp); }
+    else { sigma_308_start_element(m_bsp); }
+    m_running = true;
+    return;
+}
+
+std::int8_t sigma_308_sensor::stop_inner(sigma_308_element_control* control)
+{
     if (!m_running) { return hal::CONTROL_OK; }
-    control.stop_one(m_bsp);
+    if (control) { control->stop_one(m_bsp); }
+    else { sigma_308_stop_element(m_bsp); }
     m_running = false;
+    // 保留实际绑定及端口 fps；此时 ISP 的 IQ 线程可能仍在读取端口信息。
+    // 再次 start 复用绑定；最后一次 release 才拆除。
     return hal::CONTROL_OK;
 }
 
@@ -93,6 +204,7 @@ std::int32_t sigma_308_sensor::get_exposure(std::uint32_t&)
 
 std::int32_t sigma_308_sensor::get_output_media_info(std::uint32_t index, hal::media_info& info) const
 {
+    std::lock_guard<std::mutex> lock(m_state_mutex);
     if (index != 0) { return hal::CONTROL_INVALID_ARGUMENT; }
     if (!m_bsp) { return hal::CONTROL_INVALID_STATE; }
     const auto port = m_bsp->get_outport(index);
@@ -110,46 +222,61 @@ std::int32_t sigma_308_sensor::get_output_media_info(std::uint32_t index, hal::m
 
 std::int8_t sigma_308_sensor::connect_next(hal::node& next, std::uint32_t out, std::uint32_t in)
 {
+    std::lock_guard<std::mutex> lock(m_state_mutex);
     if (!m_bsp || m_running) { return hal::CONTROL_INVALID_STATE; }
     if (out != 0) { return hal::CONTROL_INVALID_ARGUMENT; }
-    const auto* endpoint = dynamic_cast<const sigma_308_endpoint*>(&next);
+    auto* endpoint = dynamic_cast<sigma_308_endpoint*>(&next);
     bsp_308g::input_endpoint target;
-    if (!endpoint || !endpoint->get_input_endpoint(in, target)) {
+    if (!endpoint || !endpoint->get_input_endpoint(in, target) || !target.hardware_binding) {
         return hal::CONTROL_UNSUPPORTED;
     }
-    // Sensor 首版只接硬件 ISP；隐藏 pull 在后续 SCL 适配中实现。
-    if (!target.hardware_binding) { return hal::CONTROL_UNSUPPORTED; }
     if (!target.element || target.port >= static_cast<std::uint32_t>(target.element->get_inport_count())) {
         return hal::CONTROL_INVALID_ARGUMENT;
     }
-    const auto input = target.element->get_inport(target.port);
-    if (!input || input->is_connected()) { return hal::CONTROL_INVALID_STATE; }
-    if (!m_bsp->connect_next(target.element, out, target.port, target.bind_type)) {
-        LOGD("308G sensor: VIF downstream bind failed");
-        return hal::CONTROL_INVALID_STATE;
+    for (const auto& connection : m_connections) {
+        if (connection.downstream == &next && connection.input == in) { return hal::CONTROL_OK; }
     }
+    // 先分配登记空间，再交给下游准备规格；失败不留下半条逻辑连接。
+    m_connections.push_back({&next, in, target});
+    try {
+        if (!endpoint->prepare_input(in, m_bsp->get_outport(out))) {
+            m_connections.pop_back();
+            return hal::CONTROL_INVALID_STATE;
+        }
+    } catch (...) {
+        m_connections.pop_back();
+        throw;
+    }
+    // 不调用 sv_vif::connect_next：此时不使能 VIF 输出、不建立硬件绑定。
     return hal::CONTROL_OK;
 }
 
 std::int8_t sigma_308_sensor::disconnect_next(hal::node& next, std::uint32_t out, std::uint32_t in)
 {
+    std::lock_guard<std::mutex> lock(m_state_mutex);
     if (!m_bsp || m_running) { return hal::CONTROL_INVALID_STATE; }
     if (out != 0) { return hal::CONTROL_INVALID_ARGUMENT; }
-    const auto* endpoint = dynamic_cast<const sigma_308_endpoint*>(&next);
-    bsp_308g::input_endpoint target;
-    if (!endpoint || !endpoint->get_input_endpoint(in, target) || !target.element) {
-        return hal::CONTROL_UNSUPPORTED;
+    auto* endpoint = dynamic_cast<sigma_308_endpoint*>(&next);
+    const auto found = std::find_if(m_connections.begin(), m_connections.end(),
+        [&](const output_connection& connection) {
+            return connection.downstream == &next && connection.input == in;
+        });
+    if (!endpoint || found == m_connections.end()) { return hal::CONTROL_INVALID_STATE; }
+    const auto input = found->target.element->get_inport(found->target.port);
+    if (!input) { return hal::CONTROL_INVALID_STATE; }
+    if (input->is_connected()) {
+        if (input->m_connect_port.lock() != m_bsp->get_outport(out)) {
+            return hal::CONTROL_INVALID_STATE;
+        }
+        // release 在下游停止、IQ 线程退出后执行；原库解绑错误透传限制仍存在。
+        found->target.element->disconnect_inport(found->target.port);
+        if (input->is_connected()) { return hal::CONTROL_INVALID_STATE; }
     }
-    if (target.port >= static_cast<std::uint32_t>(target.element->get_inport_count())) {
-        return hal::CONTROL_INVALID_ARGUMENT;
-    }
-    const auto input = target.element->get_inport(target.port);
-    if (!input || input->m_connect_port.lock() != m_bsp->get_outport(out)) {
+    if (!endpoint->release_input(in, m_bsp->get_outport(out))) {
         return hal::CONTROL_INVALID_STATE;
     }
-    // 返回空指针也可能已成功拆链（一对多时上游仍有其他连接），需检查输入口。
-    target.element->disconnect_inport(target.port);
-    return input->is_connected() ? hal::CONTROL_INVALID_STATE : hal::CONTROL_OK;
+    m_connections.erase(found);
+    return hal::CONTROL_OK;
 }
 
 }

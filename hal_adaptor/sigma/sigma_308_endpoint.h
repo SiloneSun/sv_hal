@@ -18,6 +18,12 @@ public:
     { return hal::CONTROL_UNSUPPORTED; }
     virtual std::int8_t stop_with(sigma_308_element_control&)
     { return hal::CONTROL_UNSUPPORTED; }
+    // 可选的准备阶段输入登记：仅传递媒体配置，不建立 sv/MI 连接。
+    // 接收端自己维护输入规格；不支持延迟连接的节点保留默认拒绝。
+    virtual bool prepare_input(std::uint32_t, const std::shared_ptr<sv::sv_port_out>&)
+    { return false; }
+    virtual bool release_input(std::uint32_t, const std::shared_ptr<sv::sv_port_out>&)
+    { return false; }
     // 失败时不修改 endpoint。
     virtual bool get_input_endpoint(std::uint32_t, bsp_308g::input_endpoint&) const
     {

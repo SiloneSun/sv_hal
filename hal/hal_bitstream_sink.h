@@ -1,0 +1,29 @@
+#ifndef HAL_BITSTREAM_SINK_H
+#define HAL_BITSTREAM_SINK_H
+
+#include "hal_base_node.h"
+#include <string>
+
+namespace hal {
+
+// 编码裸码流文件节点，不提供 MP4 封装，也不要求 app 逐包搬运数据。
+class hal_bitstream_sink : public node {
+public:
+    ~hal_bitstream_sink() override = default;
+    // 停止状态下设置下一次 start 的路径；复制路径，不保留调用方引用。
+    // set_path 不创建文件；start 排他创建新文件，不覆盖/追加已有文件。
+    // 创建失败必须返回错误，不能仅依赖 app 的存在性检查避免覆盖。
+    virtual std::int32_t set_path(const std::string& path) = 0;
+    // pipeline 先停止上游 VENC，确认不再交付码流，再调用本节点 stop。
+    // stop 关闭接收入口，等待已接受的数据写完，再关闭文件；
+    // 无论同步写入或内部异步队列，成功返回后均不得再使用本次文件。
+    // 写入/收尾失败须反馈，保留必要清理状态供重试，不得静默丢弃后报告成功。
+    // stop 保留准备资源供再次 start；不要求 HAL 或 app 搬运编码数据。
+    // 目录选择、命名和编码格式选择由 app 负责，不根据后缀推断编码格式。
+
+protected:
+    hal_bitstream_sink(std::uint32_t inputs, std::uint32_t outputs) : node(inputs, outputs) {}
+};
+
+}
+#endif

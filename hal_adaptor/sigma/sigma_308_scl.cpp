@@ -1,6 +1,7 @@
 #include "sigma_308_scl.h"
 #include "sigma_308_element_control.h"
 #include "bsp/308g/nv12_pull.h"
+#include "bsp/308g/scl_output.h"
 #include "sv_scl.h"
 #include <mutex>
 #include <utility>
@@ -9,6 +10,75 @@ namespace hal_adaptor {
 
 sigma_308_scl::sigma_308_scl(std::uint32_t width, std::uint32_t height)
     : hal_scl(1, 3), m_width(width), m_height(height) {}
+
+std::int32_t sigma_308_scl::get_output_capabilities(
+    std::uint32_t port, hal::scl_output_capabilities& capabilities) const
+{
+    if (port >= 3) { return hal::CONTROL_INVALID_ARGUMENT; }
+    if (!m_bsp || !m_bsp->get_inport(0)->is_connected()) {
+        return hal::CONTROL_INVALID_STATE;
+    }
+    // 308G 的 HWSCL0/1 最大 4K，HWSCL2 最大 1080p。缩放组合还须绑定时校验。
+    capabilities = {16, port == 2 ? 1920u : 3840u,
+                    16, port == 2 ? 1080u : 2160u, 2, 2, true, true};
+    return hal::CONTROL_OK;
+}
+
+std::int32_t sigma_308_scl::get_output_config(
+    std::uint32_t port, hal::scl_output_config& config) const
+{
+    hal::scl_output_capabilities capabilities;
+    const auto status = get_output_capabilities(port, capabilities);
+    if (status != 0) { return status; }
+    const auto output = m_bsp->get_outport(port);
+    const auto media = output ? output->get_mediainfo() : nullptr;
+    if (!media || media->v.rc.w <= 0 || media->v.rc.h <= 0) { return hal::CONTROL_INVALID_STATE; }
+    const auto crop = output->get_crop();
+    hal::scl_output_config result;
+    result.width = media->v.rc.w;
+    result.height = media->v.rc.h;
+    result.use_full_input = crop.w == 0 && crop.h == 0;
+    result.crop = {crop.x, crop.y, crop.w, crop.h};
+    config = result;
+    return hal::CONTROL_OK;
+}
+
+std::int32_t sigma_308_scl::set_output_config(
+    std::uint32_t port, const hal::scl_output_config& config)
+{
+    hal::scl_output_capabilities capabilities;
+    auto status = get_output_capabilities(port, capabilities);
+    if (status != 0) { return status; }
+    const auto output = m_bsp->get_outport(port);
+    if (!output || output->is_connected() || m_pulls.count(port)) { return hal::CONTROL_INVALID_STATE; }
+    if (!config.width || !config.height) { return hal::CONTROL_INVALID_ARGUMENT; }
+    if (config.width < capabilities.min_width || config.width > capabilities.max_width ||
+        config.height < capabilities.min_height || config.height > capabilities.max_height ||
+        config.width % 2 || config.height % 2) { return hal::CONTROL_UNSUPPORTED; }
+    hal::media_info input;
+    status = get_input_media_info(0, input);
+    if (status != 0) { return status; }
+    sv::SV_RECT crop{};
+    if (!config.use_full_input) {
+        const auto& requested = config.crop;
+        if (!requested.width || !requested.height) { return hal::CONTROL_INVALID_ARGUMENT; }
+        if (requested.width < 16 || requested.height < 16 ||
+            requested.x % 2 || requested.y % 2 || requested.width % 2 || requested.height % 2 ||
+            std::uint64_t(requested.x) + requested.width > input.width ||
+            std::uint64_t(requested.y) + requested.height > input.height ||
+            requested.x > 65535 || requested.y > 65535 ||
+            requested.width > 65535 || requested.height > 65535) {
+            return hal::CONTROL_UNSUPPORTED;
+        }
+        crop.x = requested.x; crop.y = requested.y;
+        crop.w = requested.width; crop.h = requested.height;
+    }
+    // 未绑定时只保存端口配置；硬件组合校验由 sv_element 的绑定/使能执行。
+    // 缩放/裁切配置不改变平台已有的缓冲对齐策略。
+    return bsp_308g::configure_scl_output(m_bsp, port, config.width, config.height, crop,
+                                         output->get_align_32())
+        ? hal::CONTROL_OK : hal::CONTROL_INVALID_STATE;
+}
 
 sigma_308_scl::~sigma_308_scl()
 {
@@ -56,6 +126,14 @@ std::int8_t sigma_308_scl::init()
     }
     // 有效尺寸不扩大到 32 对齐；硬件仍可能存在 stride/padding。
     output->set_align_32(false);
+    // 所有输出口有可查询、可恢复的初始配置，不创建 pull 或送帧。
+    for (unsigned port = 1; port < 3; ++port) {
+        const auto extra = scl->get_outport(port);
+        if (!extra || !extra->set_subtype(sv::subtype_yuv420) || !extra->set_depth(2, 4) ||
+            !bsp_308g::configure_scl_output(scl, port, m_width, m_height, {}, false)) {
+            return hal::CONTROL_INVALID_STATE;
+        }
+    }
     m_bsp = std::move(scl);
     m_channel_started = true;
     LOGD("308G SCL: output[0]=%ux%u NV12", static_cast<unsigned>(m_width),
@@ -69,8 +147,10 @@ std::int8_t sigma_308_scl::deinit()
     if (!m_bsp) { return hal::CONTROL_OK; }
     if (!m_pulls.empty()) { return hal::CONTROL_INVALID_STATE; }
     if (m_bsp->get_inport(0)->is_connected()) { return hal::CONTROL_INVALID_STATE; }
-    const auto output = m_bsp->get_outport(0);
-    if (output && output->is_connected()) { return hal::CONTROL_INVALID_STATE; }
+    for (unsigned port = 0; port < 3; ++port) {
+        const auto output = m_bsp->get_outport(port);
+        if (output && output->is_connected()) { return hal::CONTROL_INVALID_STATE; }
+    }
     stop();
     m_bsp.reset();
     return hal::CONTROL_OK;
@@ -180,7 +260,6 @@ std::int32_t sigma_308_scl::get_input_media_info(std::uint32_t index, hal::media
 std::int32_t sigma_308_scl::get_output_media_info(std::uint32_t index, hal::media_info& info) const
 {
     if (index >= 3) { return hal::CONTROL_INVALID_ARGUMENT; }
-    if (index != 0) { return hal::CONTROL_UNSUPPORTED; }
     if (!m_bsp) { return hal::CONTROL_INVALID_STATE; }
     const auto input = m_bsp->get_inport(0);
     if (!input || !input->is_connected()) { return hal::CONTROL_INVALID_STATE; }
@@ -197,9 +276,8 @@ std::int32_t sigma_308_scl::get_output_media_info(std::uint32_t index, hal::medi
 
 std::int8_t sigma_308_scl::connect_next(hal::node& next, std::uint32_t out, std::uint32_t in)
 {
-    if (!m_bsp || m_running) { return hal::CONTROL_INVALID_STATE; }
+    if (!m_bsp) { return hal::CONTROL_INVALID_STATE; }
     if (out >= 3) { return hal::CONTROL_INVALID_ARGUMENT; }
-    if (out != 0) { return hal::CONTROL_UNSUPPORTED; }
     if (!m_bsp->get_inport(0)->is_connected()) { return hal::CONTROL_INVALID_STATE; }
     const auto* endpoint = dynamic_cast<const sigma_308_endpoint*>(&next);
     bsp_308g::input_endpoint target;
@@ -209,12 +287,19 @@ std::int8_t sigma_308_scl::connect_next(hal::node& next, std::uint32_t out, std:
     if (!target.element) { return hal::CONTROL_INVALID_STATE; }
     const auto input = target.element->get_inport(target.port);
     if (!input || input->is_connected()) { return hal::CONTROL_INVALID_STATE; }
+    const auto output = m_bsp->get_outport(out);
+    if (!output) { return hal::CONTROL_INVALID_ARGUMENT; }
+    // 运行中只增加空闲输出口上的硬件分支，不改已有软件 pull 的订阅和启停。
+    if (m_running && (output->is_connected() || m_pulls.count(out))) {
+        return hal::CONTROL_WOULD_BLOCK;
+    }
+    if (m_running && !target.hardware_binding) { return hal::CONTROL_UNSUPPORTED; }
     // 两种能力可同时存在；硬件绑定成功时无需取帧及像素拷贝。
     if (target.hardware_binding) {
         if (m_bsp->connect_next(target.element, out, target.port, target.bind_type)) {
             return hal::CONTROL_OK;
         }
-        if (!target.software_callback || input->is_connected()) {
+        if (m_running || !target.software_callback || input->is_connected()) {
             return hal::CONTROL_INVALID_STATE;
         }
     }
@@ -225,7 +310,10 @@ std::int8_t sigma_308_scl::connect_next(hal::node& next, std::uint32_t out, std:
     if (created) {
         const auto name = std::string("hal308_scl_") + std::to_string(m_bsp->get_chnid()) +
                           "_pull_" + std::to_string(out);
-        auto pull = std::make_shared<bsp_308g::nv12_pull>(name, m_width, m_height);
+        hal::media_info media;
+        const auto queried = get_output_media_info(out, media);
+        if (queried != 0) { return static_cast<std::int8_t>(queried); }
+        auto pull = std::make_shared<bsp_308g::nv12_pull>(name, media.width, media.height);
         if (!m_bsp->connect_next(pull, out, 0, E_MI_SYS_BIND_TYPE_FRAME_BASE)) {
             return hal::CONTROL_INVALID_STATE;
         }
@@ -244,9 +332,8 @@ std::int8_t sigma_308_scl::connect_next(hal::node& next, std::uint32_t out, std:
 
 std::int8_t sigma_308_scl::disconnect_next(hal::node& next, std::uint32_t out, std::uint32_t in)
 {
-    if (!m_bsp || m_running) { return hal::CONTROL_INVALID_STATE; }
+    if (!m_bsp) { return hal::CONTROL_INVALID_STATE; }
     if (out >= 3) { return hal::CONTROL_INVALID_ARGUMENT; }
-    if (out != 0) { return hal::CONTROL_UNSUPPORTED; }
     const auto* endpoint = dynamic_cast<const sigma_308_endpoint*>(&next);
     bsp_308g::input_endpoint target;
     if (!endpoint || !endpoint->get_input_endpoint(in, target) || !target.element) {
@@ -259,6 +346,8 @@ std::int8_t sigma_308_scl::disconnect_next(hal::node& next, std::uint32_t out, s
         target.element->disconnect_inport(target.port);
         return input->is_connected() ? hal::CONTROL_INVALID_STATE : hal::CONTROL_OK;
     }
+    // 软件回调及 pull 的动态停止/拆订阅尚未实现，运行时拒绝且不修改连接。
+    if (m_running) { return hal::CONTROL_UNSUPPORTED; }
     const auto found = m_pulls.find(out);
     if (found == m_pulls.end() || upstream != found->second->get_outport(0)) {
         return hal::CONTROL_INVALID_STATE;

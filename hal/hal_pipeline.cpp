@@ -19,7 +19,7 @@ std::int8_t pipeline::stop_node(node& value)
 
 pipeline::~pipeline()
 {
-    // 先停止所有功能，再释放资源；不能在其他功能仍运行时逐个拆链。
+    // 析构时先停止所有功能，再释放资源，尽量避免底层清理时仍有数据回调。
     for (const auto& feature : m_features) {
         if (stop_feature(feature.first) != 0) { break; }
     }

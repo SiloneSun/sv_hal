@@ -3,6 +3,29 @@
 
 namespace hal {
 
+std::int8_t pipeline::resource_request::configure(
+    const std::function<std::int8_t()>& apply, const std::function<std::int8_t()>& restore)
+{
+    std::lock_guard<std::mutex> lock(m_owner.m_state_mutex);
+    if (m_owner.m_preparing_thread != std::this_thread::get_id()) { return CONTROL_INVALID_STATE; }
+    if (m_in_request) { m_status = CONTROL_INVALID_STATE; return m_status; }
+    if (m_status != CONTROL_OK) { return m_status; }
+    if (!apply || !restore) { m_status = CONTROL_INVALID_ARGUMENT; return m_status; }
+    m_in_request = true;
+    try {
+        m_owner.m_features.at(m_feature).actions.push_back({{}, nullptr, nullptr, restore});
+        std::int8_t status;
+        { external_call unlocked(m_owner); status = apply(); }
+        if (m_status == CONTROL_OK) { m_status = status; }
+    } catch (...) {
+        m_in_request = false;
+        m_status = CONTROL_INVALID_STATE;
+        throw;
+    }
+    m_in_request = false;
+    return m_status;
+}
+
 std::int8_t pipeline::resource_request::acquire_node(const std::string& name,
                                                    const node_creator& create)
 {
@@ -53,7 +76,6 @@ std::int8_t pipeline::prepare_feature(
         if (!entry.second.prepared || entry.second.runtime_failed) { return CONTROL_INVALID_STATE; }
     }
     if (m_features.count(feature)) { return CONTROL_OK; }
-    if (has_feature_runners()) { return CONTROL_WOULD_BLOCK; }
 
     resource_request request(*this, feature);
     m_features.emplace(feature, feature_resources{});
@@ -143,13 +165,16 @@ std::int8_t pipeline::acquire_feature_connection(const std::string& feature,
     auto* in = destination->second->get_inport(input);
     if (!out || !in) { return CONTROL_INVALID_ARGUMENT; }
     auto& actions = m_features.at(feature).actions;
+    // 检索是否已有此edge
     auto existing = std::find_if(m_edges.begin(), m_edges.end(), [&](const edge& value) {
         return value.out == out && value.in == in;
     });
+
     if (existing != m_edges.end()) {
-        if (existing->users.count(feature)) { return CONTROL_OK; }
+        // 存在edge， 是否是同一个feature登记的？
+        if (existing->users.count(feature)) { return CONTROL_OK; } // 是同一个feature已经登记过这条edge，直接返回
         actions.push_back({{}, out, in});
-        try { existing->users.insert(feature); }
+        try { existing->users.insert(feature); } // 将这个feature加入到这条edge的users中，即 登记该feature的连接申请
         catch (...) { actions.pop_back(); throw; }
         return CONTROL_OK;
     }
@@ -190,7 +215,8 @@ std::int8_t pipeline::release_feature_inner(const std::string& feature)
     if (m_releasing_resources) { return CONTROL_INVALID_STATE; }
     auto entry = m_features.find(feature);
     if (entry == m_features.end()) { return CONTROL_OK; }
-    if (has_feature_runners()) { return CONTROL_WOULD_BLOCK; }
+    // 只要求本功能已停止；其他功能的运行申请由逐节点/逐连接计数保护。
+    if (!entry->second.running_nodes.empty()) { return CONTROL_INVALID_STATE; }
     // deinit/disconnect 可能执行外部回调；在整个清理期间阻止重入修改资源表。
     struct release_guard {
         bool& active;
@@ -216,7 +242,13 @@ std::int8_t pipeline::release_feature_inner(const std::string& feature)
     // 反向撤回成功操作。申请端点总在连接之前，所以相关边先于最后节点申请释放。
     while (!resources.actions.empty()) {
         const auto& action = resources.actions.back();
-        if (!action.name.empty()) {
+        if (action.restore) {
+            try {
+                external_call unlocked(*this);
+                resources.cleanup_status = action.restore();
+            } catch (...) { resources.cleanup_status = CONTROL_INVALID_STATE; }
+            if (resources.cleanup_status != CONTROL_OK) { return resources.cleanup_status; }
+        } else if (!action.name.empty()) {
             auto users = m_node_users.find(action.name);
             auto value = m_nodes.find(action.name);
             if (users == m_node_users.end() || value == m_nodes.end() || !users->second.count(feature)) {
@@ -225,6 +257,10 @@ std::int8_t pipeline::release_feature_inner(const std::string& feature)
             }
             if (users->second.size() == 1) {
                 const auto* owner = value->second.get();
+                if (m_node_runners.count(value->second.get())) {
+                    resources.cleanup_status = CONTROL_WOULD_BLOCK;
+                    return resources.cleanup_status;
+                }
                 const bool connected = std::any_of(m_edges.begin(), m_edges.end(), [&](const edge& e) {
                     return e.out->owner() == owner || e.in->owner() == owner;
                 });
@@ -295,11 +331,6 @@ std::size_t pipeline::connection_reference_count(const std::string& upstream, st
         if (connection.out == out && connection.in == in) { return connection.users.size(); }
     }
     return 0;
-}
-
-bool pipeline::has_feature_runners() const
-{
-    return !m_node_runners.empty();
 }
 
 std::size_t pipeline::node_running_count(const std::string& name) const

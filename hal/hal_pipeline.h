@@ -61,6 +61,11 @@ public:
         std::int8_t acquire_node(const std::string& name, const node_creator& create);
         std::int8_t connect(const std::string& upstream, std::uint32_t output,
                             const std::string& downstream, std::uint32_t input);
+        // 对已申请节点执行可撤回配置；restore 在 release/准备失败时逆序执行。
+        // 先记录 restore 再执行 apply，部分失败也须恢复；恢复失败保留记录供重试。
+        // 回调不得保存 request，不得再次控制 pipeline；须由调用方保证配置独占。
+        std::int8_t configure(const std::function<std::int8_t()>& apply,
+                              const std::function<std::int8_t()>& restore);
     private:
         friend class pipeline;
         resource_request(pipeline& owner, const std::string& feature)
@@ -81,7 +86,8 @@ public:
     std::size_t node_reference_count(const std::string& name) const;
     std::size_t connection_reference_count(const std::string& upstream, std::uint32_t output,
                                            const std::string& downstream, std::uint32_t input) const;
-    // 运行时不改图；release 先停止自身，有其他运行使用者时返回 WOULD_BLOCK。
+    // 允许其他功能运行时 prepare/release；平台按具体配置/绑定操作判断是否支持。
+    // release 先停止本功能，只撤回自身申请，不停止其他功能的共享资源。
     // 与旧 add_node/connect/clear_nodes/整图启停接口禁止混用。
 private:
     // 公开控制入口先抢占控制权，再锁状态；内部函数不重复获取控制锁。
@@ -125,7 +131,6 @@ private:
                                           const std::string& downstream, std::uint32_t input);
     std::int8_t release_feature_inner(const std::string& feature);
     std::int8_t stop_feature_inner(const std::string& feature);
-    bool has_feature_runners() const;
     std::int8_t start_node(node& value);
     std::int8_t stop_node(node& value);
     std::int8_t disconnect_all();
@@ -135,9 +140,11 @@ private:
         std::set<std::string> users;
     };
     struct resource_action {
-        std::string name; // 非空表示节点申请；否则表示下面的端口连接申请。
+        // restore 非空表示配置恢复；否则 name 非空为节点申请，其余为连接申请。
+        std::string name;
         hal_node_port_out* out = nullptr;
         hal_node_port_in* in = nullptr;
+        std::function<std::int8_t()> restore;
     };
     struct feature_resources {
         std::vector<resource_action> actions;

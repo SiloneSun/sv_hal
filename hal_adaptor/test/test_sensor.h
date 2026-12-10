@@ -7,6 +7,13 @@ namespace hal_adaptor {
 class test_sensor final : public hal::hal_sensor, public test_endpoint {
 public:
     test_sensor() : hal_sensor(0, 1) {}
+    // 模式适配尚未实现；明确返回不支持，不伪造列表或修改实际模式。
+    std::int32_t get_supported_modes(std::vector<hal::sensor_mode>&) const override
+    { return hal::CONTROL_UNSUPPORTED; }
+    std::int32_t set_mode(const hal::sensor_mode&) override
+    { return hal::CONTROL_UNSUPPORTED; }
+    std::int32_t get_mode(hal::sensor_mode&) const override
+    { return hal::CONTROL_UNSUPPORTED; }
     std::int8_t init() override;
     std::int8_t deinit() override;
     std::int8_t start() override;

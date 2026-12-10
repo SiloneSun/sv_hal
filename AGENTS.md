@@ -1,5 +1,5 @@
 # 项目规则入口
 
-在本仓库进行代码设计、修改或审查前，必须阅读并遵守 [rule/project_rule.md](rule/project_rule.md)。
+在本仓库进行代码设计、修改或审查前，必须先阅读并遵守 [hal_demo2/rule.md](../rule.md) 的依赖边界，以及 [rule/project_rule.md](rule/project_rule.md)。
 
 涉及架构或接口调整时，先与用户讨论并确认；新增或变更的已确认规则应及时同步到该文档。不得将待讨论建议写成已确认规则，也不得将设计目标描述成已实现能力。

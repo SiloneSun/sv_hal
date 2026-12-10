@@ -10,6 +10,14 @@ namespace hal_adaptor {
 class test_scl final : public hal::hal_scl, public test_endpoint {
 public:
     test_scl() : hal_scl(1, 1) {}
+    // 新能力暂未接入 BSP，不伪造支持范围或配置成功。
+    std::int32_t get_output_capabilities(
+        std::uint32_t, hal::scl_output_capabilities&) const override
+    { return hal::CONTROL_UNSUPPORTED; }
+    std::int32_t get_output_config(std::uint32_t, hal::scl_output_config&) const override
+    { return hal::CONTROL_UNSUPPORTED; }
+    std::int32_t set_output_config(std::uint32_t, const hal::scl_output_config&) override
+    { return hal::CONTROL_UNSUPPORTED; }
     std::int8_t init() override;
     std::int8_t deinit() override;
     std::int8_t start() override;

@@ -38,17 +38,30 @@ int main()
 
     // factory 先创建、后销毁，其生命周期覆盖 camera。
     sx_app::camera camera(*factory);
-    int result = camera.init();
-    if (result != 0) {
-        LOGD("Camera initialization failed, status=%d", result);
-    } else if (!exit_requested) {
-        result = camera.start();
-        if (result != 0) {
-            LOGD("Camera start failed, status=%d", result);
-        } else {
-            while (!exit_requested) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
+    // 测试入口只调用 camera；链路、模式选择和文件命名由 camera 维护。
+    const sx_app::recording_config recording;
+    int result = 0;
+    if (!exit_requested) {
+        result = camera.preparePreview();
+        if (result != 0) { LOGD("Preview preparation failed, status=%d", result); }
+    }
+    // 当前不能运行中修改拓扑，两项功能都准备成功后才启动。
+    if (result == 0 && !exit_requested) {
+        result = camera.prepareRecording(recording);
+        if (result != 0) { LOGD("Recording preparation failed, status=%d", result); }
+    }
+    if (result == 0 && !exit_requested) {
+        result = camera.startPreview();
+        if (result != 0) { LOGD("Preview start failed, status=%d", result); }
+    }
+    if (result == 0 && !exit_requested) {
+        result = camera.startRecording();
+        if (result != 0) { LOGD("Recording start failed, status=%d", result); }
+    }
+    if (result == 0 && !exit_requested) {
+        LOGD("Preview and recording running; send SIGINT or SIGTERM to stop");
+        while (!exit_requested) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
 
