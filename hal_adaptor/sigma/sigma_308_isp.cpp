@@ -1,7 +1,7 @@
 #include "sigma_308_isp.h"
 #include "sigma_308_element_control.h"
 #include "bsp/308g/preview_isp.h"
-#include "sv_calibrate_service.h"
+#include "bsp/308g/calibration/calibrate_service.h"
 #include "mi_sensor.h"
 #include <cstring>
 #include <fstream>
@@ -43,7 +43,7 @@ std::int8_t sigma_308_isp::init()
         return hal::CONTROL_INVALID_STATE;
     }
     // 服务为进程级静态实例，生命周期覆盖 ISP 及其校准线程。
-    isp->set_calibrate_interface(sv_calibrate_service::get_instance());
+    isp->set_calibrate_interface(bsp_308g::calibrate_service::get_instance());
     if (!isp->get_inport(0)) { return hal::CONTROL_INVALID_STATE; }
     m_bsp = std::move(isp);
     LOGD("308G ISP: initialized, IQ=%s", iq_file);
@@ -54,7 +54,7 @@ std::int8_t sigma_308_isp::deinit()
 {
     if (m_running) { return hal::CONTROL_INVALID_STATE; }
     if (!m_bsp) { return hal::CONTROL_OK; }
-    if (m_bsp->get_inport(0)->is_connected()) { return hal::CONTROL_INVALID_STATE; }
+    if (!m_prepared_input.expired() || m_bsp->get_inport(0)->is_connected()) { return hal::CONTROL_INVALID_STATE; }
     for (std::uint32_t index = 0; index < 3; ++index) {
         const auto port = m_bsp->get_outport(index);
         if (port && port->is_connected()) { return hal::CONTROL_INVALID_STATE; }
@@ -68,7 +68,7 @@ std::int8_t sigma_308_isp::check_start() const
 {
     if (!m_bsp) { return hal::CONTROL_INVALID_STATE; }
     const auto input = m_bsp->get_inport(0);
-    if (!input || !input->is_connected() || input->get_fps() <= 0) {
+    if (!input || m_prepared_input.expired() || input->get_fps() <= 0) {
         return hal::CONTROL_INVALID_STATE;
     }
     return hal::CONTROL_OK;
@@ -79,10 +79,7 @@ std::int8_t sigma_308_isp::start()
     if (m_running) { return hal::CONTROL_OK; }
     const auto status = check_start();
     if (status != 0) { return status; }
-    if (!m_bsp->enable_input()) { return hal::CONTROL_INVALID_STATE; }
     if (!m_bsp->start()) {
-        // 若回滚解绑失败，保留运行标志供 pipeline 再次 stop。
-        m_running = !m_bsp->disable_input();
         return hal::CONTROL_INVALID_STATE;
     }
     // 这里只表示已发起启动，IQ/校准仍由 BSP 异步完成。
@@ -93,8 +90,6 @@ std::int8_t sigma_308_isp::start()
 
 std::int8_t sigma_308_isp::stop()
 {
-    // 即使未开始预览也允许调用；解绑失败时保留状态供 pipeline 重试。
-    if (m_bsp && !m_bsp->disable_input()) { return hal::CONTROL_INVALID_STATE; }
     if (!m_running) { return hal::CONTROL_OK; }
     if (!m_bsp->stop()) { return hal::CONTROL_INVALID_STATE; }
     m_running = false;
@@ -112,6 +107,42 @@ std::int8_t sigma_308_isp::stop_with(sigma_308_element_control&)
     return stop();
 }
 
+bool sigma_308_isp::prepare_input(
+    std::uint32_t index, const std::shared_ptr<sv::sv_port_out>& upstream)
+{
+    if (index != 0 || !m_bsp || m_running || !upstream || !m_prepared_input.expired()) {
+        return false;
+    }
+    const auto input = m_bsp->get_inport(0);
+    const auto media = upstream->get_mediainfo();
+    if (!input || input->is_connected() || !media || media->v.rc.w <= 0 ||
+        media->v.rc.h <= 0 || upstream->get_fps() <= 0) { return false; }
+    // 当前 ISP 固定旋转 180 度，不交换宽高、不裁切。
+    // 为后级准备提供配置值，不宣称硬件已绑定或已有图像。
+    for (unsigned port = 0; port < 3; ++port) {
+        const auto output = m_bsp->get_outport(port);
+        if (!output || !output->set_mediainfo(*media)) { return false; }
+        output->set_fps(upstream->get_fps());
+    }
+    input->set_fps_from_up_element(upstream->get_fps());
+    m_prepared_input = upstream;
+    return true;
+}
+
+bool sigma_308_isp::release_input(
+    std::uint32_t index, const std::shared_ptr<sv::sv_port_out>& upstream)
+{
+    if (index != 0 || !m_bsp || m_running || m_prepared_input.lock() != upstream ||
+        m_bsp->get_inport(0)->is_connected()) { return false; }
+    for (unsigned port = 0; port < 3; ++port) {
+        const auto output = m_bsp->get_outport(port);
+        if (output && output->is_connected()) { return false; }
+    }
+    m_prepared_input.reset();
+    m_bsp->get_inport(0)->set_fps_from_up_element(0);
+    return true;
+}
+
 bool sigma_308_isp::get_input_endpoint(std::uint32_t index, bsp_308g::input_endpoint& endpoint) const
 {
     if (index != 0 || !m_bsp || m_running) { return false; }
@@ -125,8 +156,9 @@ std::int32_t sigma_308_isp::get_input_media_info(std::uint32_t index, hal::media
     if (index != 0) { return hal::CONTROL_INVALID_ARGUMENT; }
     if (!m_bsp) { return hal::CONTROL_INVALID_STATE; }
     const auto port = m_bsp->get_inport(index);
-    if (!port || !port->is_connected()) { return hal::CONTROL_INVALID_STATE; }
-    const auto media = port->get_mediainfo();
+    const auto upstream = m_prepared_input.lock();
+    if (!port || !upstream) { return hal::CONTROL_INVALID_STATE; }
+    const auto media = upstream->get_mediainfo();
     if (!media || media->v.rc.w <= 0 || media->v.rc.h <= 0 || port->get_fps() <= 0) {
         return hal::CONTROL_INVALID_STATE;
     }
@@ -141,7 +173,7 @@ std::int32_t sigma_308_isp::get_output_media_info(std::uint32_t index, hal::medi
 {
     if (index >= 3) { return hal::CONTROL_INVALID_ARGUMENT; }
     if (!m_bsp) { return hal::CONTROL_INVALID_STATE; }
-    if (!m_bsp->get_inport(0)->is_connected()) { return hal::CONTROL_INVALID_STATE; }
+    if (m_prepared_input.expired()) { return hal::CONTROL_INVALID_STATE; }
     const auto port = m_bsp->get_outport(index);
     const auto media = port ? port->get_mediainfo() : nullptr;
     if (!media || media->v.rc.w <= 0 || media->v.rc.h <= 0 || port->get_fps() <= 0) {
@@ -159,7 +191,7 @@ std::int8_t sigma_308_isp::connect_next(hal::node& next, std::uint32_t out, std:
 {
     if (!m_bsp || m_running) { return hal::CONTROL_INVALID_STATE; }
     if (out >= 3) { return hal::CONTROL_INVALID_ARGUMENT; }
-    if (!m_bsp->get_inport(0)->is_connected()) { return hal::CONTROL_INVALID_STATE; }
+    if (m_prepared_input.expired()) { return hal::CONTROL_INVALID_STATE; }
     const auto* endpoint = dynamic_cast<const sigma_308_endpoint*>(&next);
     bsp_308g::input_endpoint target;
     if (!endpoint || !endpoint->get_input_endpoint(in, target) || !target.hardware_binding) {

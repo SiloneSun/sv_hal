@@ -21,7 +21,7 @@ public:
     std::string name;
     std::vector<std::string>& events;
     bool fail_init = false, fail_deinit = false, fail_disconnect = false;
-    bool fail_start = false, fail_stop = false;
+    bool fail_start = false, fail_stop = false, fail_connect = false;
     bool throw_init = false, throw_connect = false, throw_deinit = false;
     int initialized = 0, deinitialized = 0, connected = 0, disconnected = 0;
     std::int8_t init() override {
@@ -47,7 +47,7 @@ protected:
         ++connected;
         events.push_back("connect " + name + ":" + std::to_string(out) + ":" + std::to_string(in));
         if (throw_connect) { throw std::runtime_error("connect failure"); }
-        return 0;
+        return fail_connect ? hal::CONTROL_UNSUPPORTED : hal::CONTROL_OK;
     }
     std::int8_t disconnect_next(hal::node&, std::uint32_t out, std::uint32_t in) override {
         ++disconnected;
@@ -62,10 +62,91 @@ public:
     std::int8_t start_node(hal::node& value) override { ++starts; return value.start(); }
     std::int8_t stop_node(hal::node& value) override { ++stops; return value.stop(); }
 };
+
+void check_dynamic_branch()
+{
+    std::vector<std::string> events;
+    hal::pipeline pipe;
+    auto source = std::make_shared<probe>("source", events);
+    auto preview = std::make_shared<probe>("preview", events);
+    auto encoder = std::make_shared<probe>("encoder", events);
+    check(pipe.init() == 0, "dynamic pipeline init");
+    const auto prepare_preview = [&](hal::pipeline::resource_request& request) -> std::int8_t {
+        auto status = request.acquire_node("source", [&] { return source; });
+        if (status != 0) { return status; }
+        status = request.acquire_node("preview", [&] { return preview; });
+        return status != 0 ? status : request.connect("source", 0, "preview", 0);
+    };
+    const auto prepare_recording = [&](hal::pipeline::resource_request& request) -> std::int8_t {
+        auto status = request.acquire_node("source", [&] { return source; });
+        if (status != 0) { return status; }
+        status = request.acquire_node("encoder", [&] { return encoder; });
+        return status != 0 ? status : request.connect("source", 1, "encoder", 0);
+    };
+    check(pipe.prepare_feature("preview", prepare_preview) == 0 &&
+          pipe.start_feature("preview") == 0, "start preview before adding branch");
+    events.clear();
+    source->fail_connect = true;
+    check(pipe.prepare_feature("unsupported_branch", prepare_recording) == hal::CONTROL_UNSUPPORTED &&
+          pipe.feature_cleanup_status("unsupported_branch") == 0 &&
+          pipe.node_reference_count("source") == 1 && pipe.node_running_count("source") == 1 &&
+          !pipe.get_node("encoder") && preview->disconnected == 0,
+          "platform can reject one dynamic binding without disturbing preview");
+    source->fail_connect = false;
+    events.clear();
+    check(pipe.prepare_feature("recording", prepare_recording) == 0 &&
+          events == std::vector<std::string>{"init encoder", "connect source:1:0"} &&
+          pipe.node_running_count("source") == 1 && pipe.node_running_count("encoder") == 0,
+          "dynamic prepare does not stop preview or start new branch");
+    events.clear();
+    check(pipe.start_feature("recording") == 0 &&
+          events == std::vector<std::string>{"start encoder"},
+          "dynamic start reuses already running source");
+    events.clear();
+    check(pipe.stop_feature("recording") == 0 &&
+          events == std::vector<std::string>{"stop encoder"}, "stop branch preserves source");
+    source->fail_disconnect = true;
+    check(pipe.release_feature("recording") != 0 &&
+          pipe.feature_cleanup_status("recording") != 0 &&
+          pipe.node_running_count("source") == 1 && pipe.node_reference_count("source") == 2 &&
+          pipe.get_node("encoder") == encoder && preview->disconnected == 0,
+          "failed dynamic disconnect retains cleanup and streaming preview");
+    source->fail_disconnect = false;
+    check(pipe.release_feature("recording") == 0 && !pipe.get_node("encoder") &&
+          pipe.node_running_count("source") == 1 && pipe.node_reference_count("source") == 1 &&
+          pipe.connection_reference_count("source", 0, "preview", 0) == 1,
+          "retry releases branch while preview remains running");
+    check(pipe.prepare_feature("start_failure", prepare_recording) == 0,
+          "prepare branch before dynamic start failure");
+    encoder->fail_start = true;
+    events.clear();
+    check(pipe.start_feature("start_failure") != 0 &&
+          events == std::vector<std::string>{"start encoder", "stop encoder"} &&
+          pipe.node_running_count("source") == 1 && pipe.node_running_count("preview") == 1,
+          "failed branch start does not roll back active preview runners");
+    encoder->fail_start = false;
+    check(pipe.release_feature("start_failure") == 0,
+          "release failed branch while preview remains running");
+    events.clear();
+    check(pipe.prepare_feature("failed_recording", [&](hal::pipeline::resource_request& request) -> std::int8_t {
+        const auto status = prepare_recording(request);
+        return status != 0 ? status : hal::CONTROL_UNSUPPORTED;
+    }) == hal::CONTROL_UNSUPPORTED && pipe.feature_cleanup_status("failed_recording") == 0 &&
+          !pipe.get_node("encoder") && pipe.node_reference_count("source") == 1 &&
+          pipe.node_running_count("source") == 1 && preview->disconnected == 0,
+          "failed dynamic prepare automatically retracts only new branch");
+    for (const auto& event : events) {
+        check(event != "stop source" && event != "stop preview" && event != "deinit source",
+              "dynamic rollback never stops or destroys preview resources");
+    }
+    check(pipe.release_feature("preview") == 0 && pipe.deinit() == 0, "dynamic final cleanup");
+    return;
+}
 }
 
 int main()
 {
+    check_dynamic_branch();
     std::vector<std::string> events;
     hal::pipeline pipe;
     check(pipe.init() == 0, "pipeline init");
@@ -102,8 +183,12 @@ int main()
     events.clear();
     check(pipe.stop_feature("preview") == 0 && events.empty() && pipe.node_running_count("a") == 1,
           "stopping one feature preserves another runner");
-    check(pipe.release_feature("preview") == hal::CONTROL_WOULD_BLOCK &&
-          pipe.node_reference_count("a") == 2, "release while another runner exists preserves resources");
+    check(pipe.release_feature("preview") == 0 &&
+          pipe.node_reference_count("a") == 1 && pipe.node_running_count("a") == 1 &&
+          a->disconnected == 0 && events.empty(), "release preserves another feature's shared edge and runners");
+    check(pipe.prepare_feature("preview", direct) == 0 &&
+          pipe.node_reference_count("a") == 2 && a->connected == 1,
+          "reacquire running shared nodes and edge without rebinding");
     check(pipe.stop_feature("same_connection") == 0 &&
           events == std::vector<std::string>{"stop a", "stop b"}, "last runner stops upstream first");
     events.clear();
@@ -294,11 +379,69 @@ int main()
 
     check(delegated.prepare_feature("preview", direct) == 0 &&
           delegated.start_feature("preview") == 0, "prepare before runtime graph mutation check");
-    check(delegated.prepare_feature("new_feature", direct) == hal::CONTROL_WOULD_BLOCK &&
-          delegated.node_reference_count("a") == 1, "prepare while streaming changes no claims");
+    check(delegated.prepare_feature("new_feature", direct) == 0 &&
+          delegated.node_reference_count("a") == 2 && delegated.node_running_count("a") == 1,
+          "prepare while streaming acquires resources without starting them");
+    check(delegated.release_feature("new_feature") == 0 &&
+          delegated.node_reference_count("a") == 1 && delegated.node_running_count("a") == 1,
+          "release prepared-only feature preserves streaming owner");
     check(delegated.prepare_feature("preview", direct) == 0, "repeat prepare while running is idempotent");
     check(delegated.release_feature("preview") == 0 && delegated.deinit() == 0,
           "release sole running feature stops and cleans");
+    {
+        hal::pipeline configured;
+        check(configured.init() == 0, "configuration pipeline init");
+        auto source = std::make_shared<probe>("configured source", events);
+        auto sink = std::make_shared<probe>("configured sink", events);
+        check(configured.prepare_feature("preview", [&](hal::pipeline::resource_request& request) {
+            return request.acquire_node("source", [&] { return source; });
+        }) == 0, "preserve shared node before configuration");
+        int width = 170;
+        bool fail_restore = true;
+        const auto prepare = [&](hal::pipeline::resource_request& request) -> std::int8_t {
+            auto status = request.acquire_node("source", [&] { return source; });
+            if (status != 0) { return status; }
+            status = request.configure([&]() -> std::int8_t { width = 3840; return 0; },
+                [&]() -> std::int8_t {
+                    check(configured.connection_reference_count("source", 1, "sink", 0) == 0,
+                          "disconnect downstream before restoring configuration");
+                    check(configured.node_reference_count("source") == 2,
+                          "retain configured node claim until restoration succeeds");
+                    if (fail_restore) { return hal::CONTROL_INVALID_STATE; }
+                    width = 170; return 0;
+                });
+            if (status != 0) { return status; }
+            status = request.acquire_node("sink", [&] { return sink; });
+            if (status != 0) { return status; }
+            status = request.connect("source", 1, "sink", 0);
+            return status != 0 ? status : hal::CONTROL_UNSUPPORTED;
+        };
+        check(configured.prepare_feature("recording", prepare) == hal::CONTROL_UNSUPPORTED &&
+              configured.feature_cleanup_status("recording") == hal::CONTROL_INVALID_STATE &&
+              width == 3840, "preserve original prepare error and failed restore record");
+        check(configured.start_feature("preview") == hal::CONTROL_INVALID_STATE,
+              "uncertain configuration prevents start");
+        fail_restore = false;
+        check(configured.release_feature("recording") == 0 && width == 170 &&
+              configured.node_reference_count("source") == 1,
+              "retry restoration before dropping shared resource claim");
+        check(configured.prepare_feature("recording", prepare) == hal::CONTROL_UNSUPPORTED &&
+              configured.feature_cleanup_status("recording") == 0 && width == 170,
+              "successful prepare rollback restores configuration immediately");
+        check(configured.prepare_feature("partial", [&](hal::pipeline::resource_request& request) {
+            return request.configure([&]() -> std::int8_t {
+                width = 640; return hal::CONTROL_UNSUPPORTED;
+            }, [&]() -> std::int8_t { width = 170; return 0; });
+        }) == hal::CONTROL_UNSUPPORTED && width == 170,
+              "partially failed apply still invokes restoration");
+        check(configured.prepare_feature("normal", [&](hal::pipeline::resource_request& request) {
+            return request.configure([&]() -> std::int8_t { width = 3840; return 0; },
+                [&]() -> std::int8_t { width = 170; return 0; });
+        }) == 0 && width == 3840 && configured.release_feature("normal") == 0 && width == 170,
+              "normal release restores configuration as well as failed prepare");
+        check(configured.release_feature("preview") == 0 && configured.deinit() == 0,
+              "configuration test cleanup");
+    }
     std::cout << "Pipeline resource checks passed.\n";
     return 0;
 }

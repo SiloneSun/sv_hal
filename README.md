@@ -64,7 +64,7 @@ BSP：软件测试节点 / sv_element / 本项目新增的平台节点
 | `CMakeLists.txt`、`sxl_build.sh` | CMake 构建与平台选择 |
 | `../hal_demo2.mk`、`../dep.mk` | SEE0115 SDK 的应用构建入口，位于本仓库外 |
 
-308G 实现还依赖 SDK 中的 `libraries/sv/svel`、`libraries/sv/svbs`，以及 `applications/sv_stream_demo/camera` 中的 ISP Pocket、校准和颜色转换代码。当前仓库尚不是完全独立的 308G SDK 包。
+308G 实现依赖 SDK 中的 `libraries/sv/svel`、`libraries/sv/svbs` 及平台 SDK；ISP 调参、校准和颜色转换代码在 `bsp/308g` 内独立维护，不依赖 `sv_stream_demo` 应用源码。板端仍需对应的 IQ 文件、校准数据和设备。
 
 ## 4. HAL 的核心对象
 
@@ -240,13 +240,13 @@ ctest --test-dir build/test --output-on-failure
 
 ```text
 sensor ──→ isp ──→ scl ──→ fb
- sv_vif    sv_isp_pocket   sv_scl    本地 linux_fb
+ sv_vif    本地 preview_isp   sv_scl    本地 linux_fb
 ```
 
 关键配置与职责：
 
 - Sensor：使用 SEE0115 相同设备的 VIF，当前固定模式 4，9:16 的 3K（1728×3072），30fps。
-- ISP：复用 `sv_isp_pocket` 和 `sv_calibrate_service`，按模组选择普通 IQ bin；当前创建参数设置为 `rotate_180`，让所有下游使用统一方向。
+- ISP：使用本地 `bsp_308g::isp_tuning` 和 `bsp_308g::calibrate_service`，按模组选择普通 IQ bin；当前创建参数设置为 `rotate_180`，让所有下游使用统一方向。
 - SCL：realtime0，当前工厂固定输出口 0 为 170×304 NV12；虽然对象声明三个输出口，本版仅实现输出口 0 的使用。
 - fb：独立节点，打开 `/dev/fb0`，转换为面板需要的 BGR666 三字节存储，居中写入显存；几何条件需要时仍有 90° 坐标映射。未在 fb 中添加屏幕倒装的 180° 补偿。
 - main：持续预览，`sigaction` 监听 SIGINT（Ctrl+C）和 SIGTERM；handler 只设置 `exit_requested`，主线程再执行 `camera.stop/deinit`。信号不强制取消底层正在进行的阻塞调用。
