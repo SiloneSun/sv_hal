@@ -90,7 +90,7 @@ bool linux_fb::can_connected(std::shared_ptr<sv::sv_port_out> up,
         info->v.rc.w % 2 || info->v.rc.h % 2) { return false; }
     const auto width = static_cast<std::uint32_t>(info->v.rc.w);
     const auto height = static_cast<std::uint32_t>(info->v.rc.h);
-    // 原图能放入屏幕则居中；横向显存容纳竖图时顺时针旋转，不做缩放。
+    // 原图能放入屏幕则居中；交换宽高后能放入时逆时针旋转，不做缩放。
     if (!((width <= m_variable.xres && height <= m_variable.yres) ||
           (height <= m_variable.xres && width <= m_variable.yres))) { return false; }
     m_width = width;
@@ -106,11 +106,18 @@ bool linux_fb::start()
         std::lock_guard<std::mutex> lock(m_queue_mutex);
         m_queue.clear();
         m_accepting = true;
+        m_first_received_pending = m_recovery_armed;
+        m_first_submitted_pending = m_recovery_armed;
+        m_recovery_armed = false;
     }
     try { m_thread = std::thread(&linux_fb::display_loop, this); }
     catch (...) {
         std::lock_guard<std::mutex> lock(m_queue_mutex);
         m_accepting = false;
+        // 未启动成功，保留原恢复编号和起点供后续重试。
+        m_recovery_armed = m_first_received_pending || m_first_submitted_pending;
+        m_first_received_pending = false;
+        m_first_submitted_pending = false;
         LOGD("308G fb: failed to create display thread");
         return false;
     }
@@ -121,7 +128,16 @@ bool linux_fb::stop()
 {
     {
         std::lock_guard<std::mutex> lock(m_queue_mutex);
+        if (m_accepting) {
+            ++m_recovery_id;
+            m_recovery_begin = std::chrono::steady_clock::now();
+            m_recovery_armed = true;
+            log_recovery_frame("stopped");
+        }
         m_accepting = false;
+        // stop仍排空旧队列，旧帧不能被记成下一次start的恢复帧。
+        m_first_received_pending = false;
+        m_first_submitted_pending = false;
     }
     m_ready.notify_all();
     // 排空已经接收的图像；join 完成后才允许释放显存。
@@ -139,6 +155,10 @@ void linux_fb::data_cb_custom(int port, mem_pool::buf_ptr buffer)
         std::lock_guard<std::mutex> lock(m_queue_mutex);
         if (!m_accepting || m_queue.size() >= 3) { return; }
         m_queue.push_back(std::move(buffer));
+        if (m_first_received_pending) {
+            log_recovery_frame("first_received");
+            m_first_received_pending = false;
+        }
     }
     m_ready.notify_one();
     return;
@@ -148,17 +168,39 @@ void linux_fb::display_loop()
 {
     while (true) {
         mem_pool::buf_ptr buffer;
+        std::uint64_t recovery_id = 0;
         {
             std::unique_lock<std::mutex> lock(m_queue_mutex);
             m_ready.wait(lock, [this] { return !m_accepting || !m_queue.empty(); });
             if (m_queue.empty()) { break; }
             buffer = std::move(m_queue.front());
             m_queue.pop_front();
+            recovery_id = m_recovery_id;
         }
         try {
             if (!display(buffer)) { LOGD("308G fb: frame display failed"); }
+            else {
+                std::lock_guard<std::mutex> lock(m_queue_mutex);
+                if (m_accepting && m_first_submitted_pending && recovery_id == m_recovery_id) {
+                    log_recovery_frame("first_submitted");
+                    m_first_submitted_pending = false;
+                }
+            }
         } catch (...) { LOGD("308G fb: frame conversion failed"); }
     }
+    return;
+}
+
+void linux_fb::log_recovery_frame(const char* stage) const
+{
+    // 调用方持队列锁。submitted仅表示写显存及FBIOPAN_DISPLAY成功，
+    // 不代表面板已完成扫描；steady_clock不受系统校时影响。
+    const auto now = std::chrono::steady_clock::now();
+    const auto monotonic_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_recovery_begin).count();
+    LOGD("308G fb: recovery=%llu stage=%s mono_ms=%lld since_fb_stop_ms=%lld size=%ux%u",
+         static_cast<unsigned long long>(m_recovery_id), stage, static_cast<long long>(monotonic_ms),
+         static_cast<long long>(elapsed_ms), m_width, m_height);
     return;
 }
 
@@ -187,8 +229,9 @@ bool linux_fb::display(const mem_pool::buf_ptr& buffer)
     const auto top = (variable.yres - display_height) / 2;
     for (std::uint32_t y = 0; y < m_height; ++y) {
         for (std::uint32_t x = 0; x < m_width; ++x) {
-            const auto dx = left + (rotate ? m_height - 1 - y : x);
-            const auto dy = top + (rotate ? x : y);
+            // 横向图像按逆时针 90 度映射到本板竖向显存；不改变上游像素。
+            const auto dx = left + (rotate ? y : x);
+            const auto dy = top + (rotate ? m_width - 1 - x : y);
             const auto* source = m_converted.data() + (static_cast<std::size_t>(y) * m_width + x) * 3;
             auto* target = page + static_cast<std::size_t>(dy) * m_fixed.line_length + dx * 3;
             std::memcpy(target, source, 3);

@@ -6,6 +6,7 @@
 #include <deque>
 #include <linux/fb.h>
 #include <thread>
+#include <chrono>
 
 namespace bsp_308g {
 
@@ -30,6 +31,7 @@ private:
     void display_loop();
     bool display(const mem_pool::buf_ptr& buffer);
     bool geometry_valid(const fb_var_screeninfo& variable) const;
+    void log_recovery_frame(const char* stage) const;
     std::string m_path;
     int m_fd = -1;
     std::uint8_t* m_mapping = nullptr;
@@ -42,6 +44,12 @@ private:
     std::deque<mem_pool::buf_ptr> m_queue;
     std::thread m_thread;
     bool m_accepting = false;
+    // 全部由队列锁保护；只有stop后再次start才记录恢复首帧。
+    std::uint64_t m_recovery_id = 0;
+    std::chrono::steady_clock::time_point m_recovery_begin;
+    bool m_recovery_armed = false;
+    bool m_first_received_pending = false;
+    bool m_first_submitted_pending = false;
     std::vector<std::uint8_t> m_converted;
 };
 

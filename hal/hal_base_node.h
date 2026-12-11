@@ -35,6 +35,9 @@ protected:
     virtual std::int32_t get_output_media_info(std::uint32_t, media_info&) const
     { return CONTROL_UNSUPPORTED; }
     // 仅 pipeline 可以发起公共连接变更；适配实现负责实际绑定。
+    // 返回非零须撤回本次连接登记及对下游的绑定，不留待 disconnect 的连接。
+    // 平台输出使能等内部残留仍由 adaptor 自身清理；不能让 HAL 误认绑定成功。
+    // 抛异常表示完成状态不明，pipeline 会保留清理记录并尝试 disconnect。
     virtual std::int8_t connect_next(node&, std::uint32_t, std::uint32_t)
     { return CONTROL_UNSUPPORTED; }
     virtual std::int8_t disconnect_next(node&, std::uint32_t, std::uint32_t)

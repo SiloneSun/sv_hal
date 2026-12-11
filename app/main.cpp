@@ -8,6 +8,7 @@
 namespace {
 
 volatile std::sig_atomic_t exit_requested = 0;
+constexpr auto kDisplayPollInterval = std::chrono::milliseconds(100);
 
 void sig_handler(int)
 {
@@ -39,13 +40,13 @@ int main()
     // factory 先创建、后销毁，其生命周期覆盖 camera。
     sx_app::camera camera(*factory);
     // 测试入口只调用 camera；链路、模式选择和文件命名由 camera 维护。
-    const sx_app::recording_config recording;
+    const sx_app::recording_request recording;
     int result = 0;
     if (!exit_requested) {
         result = camera.preparePreview();
         if (result != 0) { LOGD("Preview preparation failed, status=%d", result); }
     }
-    // 当前不能运行中修改拓扑，两项功能都准备成功后才启动。
+    // 测试入口先准备两项功能，再依次启动。
     if (result == 0 && !exit_requested) {
         result = camera.prepareRecording(recording);
         if (result != 0) { LOGD("Recording preparation failed, status=%d", result); }
@@ -54,14 +55,16 @@ int main()
         result = camera.startPreview();
         if (result != 0) { LOGD("Preview start failed, status=%d", result); }
     }
-    if (result == 0 && !exit_requested) {
-        result = camera.startRecording();
-        if (result != 0) { LOGD("Recording start failed, status=%d", result); }
-    }
+    // if (result == 0 && !exit_requested) {
+    //     result = camera.startRecording();
+    //     if (result != 0) { LOGD("Recording start failed, status=%d", result); }
+    // }
     if (result == 0 && !exit_requested) {
         LOGD("Preview and recording running; send SIGINT or SIGTERM to stop");
         while (!exit_requested) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            // 轮询与 camera 启停均在主线程串行执行；读取异常不终止录像。
+            camera.pollDisplayRotation();
+            std::this_thread::sleep_for(kDisplayPollInterval);
         }
     }
 

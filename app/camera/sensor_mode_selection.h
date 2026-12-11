@@ -6,6 +6,32 @@
 
 namespace sx_app {
 
+// 自适应使用严格 16:9/9:16，选择覆盖请求帧率的最大输出模式；
+// 同尺寸优先较低的可用帧率，不拿 ROI 或交换宽高冒充 Sensor 输出。
+inline std::int32_t select_adaptive_sensor_mode(const std::vector<hal::sensor_mode>& modes,
+    bool landscape, std::uint32_t fps_num, std::uint32_t fps_den, hal::sensor_mode& selected)
+{
+    if (!fps_num || !fps_den) { return hal::CONTROL_INVALID_ARGUMENT; }
+    constexpr std::uint32_t kLandscapeWidth = 16, kLandscapeHeight = 9;
+    const auto aspect_width = landscape ? kLandscapeWidth : kLandscapeHeight;
+    const auto aspect_height = landscape ? kLandscapeHeight : kLandscapeWidth;
+    const hal::sensor_mode* best = nullptr;
+    for (const auto& mode : modes) {
+        if (!mode.width || !mode.height || !mode.fps_num || !mode.fps_den ||
+            std::uint64_t(mode.width) * aspect_height != std::uint64_t(mode.height) * aspect_width ||
+            std::uint64_t(mode.fps_num) * fps_den < std::uint64_t(fps_num) * mode.fps_den) { continue; }
+        const auto pixels = std::uint64_t(mode.width) * mode.height;
+        const auto best_pixels = best ? std::uint64_t(best->width) * best->height : 0;
+        if (!best || pixels > best_pixels || (pixels == best_pixels &&
+            std::uint64_t(mode.fps_num) * best->fps_den < std::uint64_t(best->fps_num) * mode.fps_den)) {
+            best = &mode;
+        }
+    }
+    if (!best) { return hal::CONTROL_UNSUPPORTED; }
+    selected = *best;
+    return hal::CONTROL_OK;
+}
+
 inline bool sensor_mode_covers(const hal::sensor_mode& mode, const hal::sensor_mode& target)
 {
     return target.width && target.height && target.fps_num && target.fps_den &&

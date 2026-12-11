@@ -13,6 +13,7 @@ class sigma_308_venc final : public hal::hal_venc, public sigma_308_endpoint {
 public:
     sigma_308_venc() : hal_venc(1, 1) {}
     ~sigma_308_venc() override;
+    std::int32_t get_supported_profiles(std::vector<hal::venc_profile>& profiles) const override;
     std::int32_t set_config(const hal::venc_config& config) override;
     std::int8_t init() override;
     std::int8_t deinit() override;

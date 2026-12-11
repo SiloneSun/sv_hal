@@ -24,17 +24,20 @@ std::int8_t init_and_add(hal::pipeline& pipe, const std::string& name,
 
 int run_demo(hal::node_factory& factory)
 {
-    auto sensor=factory.create_hal_adaptor(hal::HW_TYPE_SENSOR);
-    auto sink=std::dynamic_pointer_cast<hal::hal_frame_sink>(
-        factory.create_hal_adaptor(hal::HW_TYPE_FRAME_SINK));
+    auto sensor_result = factory.create_hal_adaptor(hal::HW_TYPE_SENSOR, hal::kDefaultNodeId);
+    if (sensor_result.status != 0) { return sensor_result.status; }
+    auto sensor = sensor_result.value;
+    auto sink_result = factory.create_hal_adaptor(hal::HW_TYPE_FRAME_SINK, hal::kDefaultNodeId);
+    if (sink_result.status != 0) { return sink_result.status; }
+    auto sink = std::dynamic_pointer_cast<hal::hal_frame_sink>(sink_result.value);
     if (!sensor || !sink) {
         std::cout << "This platform has not implemented the Sensor -> file demo.\n";
         return 0;
     }
     hal::pipeline pipeline;
     // I420 640x480，30 FPS，裸数据；每次 start 覆盖该文件。
-    if (sink->set_path("capture.yuv")!=0 || init_and_add(pipeline,"sensor",sensor)!=0 ||
-        init_and_add(pipeline,"file",sink)!=0 || pipeline.init()!=0 ||
+    if (sink->set_path("capture.yuv")!=0 || init_and_add(pipeline,hal::make_node_name(hal::HW_TYPE_SENSOR, hal::kDefaultNodeId),sensor)!=0 ||
+        init_and_add(pipeline,hal::make_node_name(hal::HW_TYPE_FRAME_SINK, hal::kDefaultNodeId),sink)!=0 || pipeline.init()!=0 ||
         pipeline.connect(sensor->get_outport(),sink->get_inport())!=0 || pipeline.start()!=0) {
         std::cerr << "Pipeline setup/start failed.\n";
         return 1;
@@ -48,21 +51,29 @@ int run_demo(hal::node_factory& factory)
 
 int test_preview(hal::node_factory& factory)
 {
-    auto sensor = factory.create_hal_adaptor(hal::HW_TYPE_SENSOR);
+    auto sensor_result = factory.create_hal_adaptor(hal::HW_TYPE_SENSOR, hal::kDefaultNodeId);
+    if (sensor_result.status != 0) { return sensor_result.status; }
+    auto sensor = sensor_result.value;
     PTR_NULL_CHECK(sensor, "Failed to create 'sensor' node");
-    auto isp = factory.create_hal_adaptor(hal::HW_TYPE_ISP);
+    auto isp_result = factory.create_hal_adaptor(hal::HW_TYPE_ISP, hal::kDefaultNodeId);
+    if (isp_result.status != 0) { return isp_result.status; }
+    auto isp = isp_result.value;
     PTR_NULL_CHECK(isp, "Failed to create 'isp' node");
-    auto scl = factory.create_hal_adaptor(hal::HW_TYPE_SCL);
+    auto scl_result = factory.create_hal_adaptor(hal::HW_TYPE_SCL, hal::kDefaultNodeId);
+    if (scl_result.status != 0) { return scl_result.status; }
+    auto scl = scl_result.value;
     PTR_NULL_CHECK(scl, "Failed to create 'scl' node");
-    auto sink = std::dynamic_pointer_cast<hal::hal_frame_sink>(factory.create_hal_adaptor(hal::HW_TYPE_FRAME_SINK));
+    auto sink_result = factory.create_hal_adaptor(hal::HW_TYPE_FRAME_SINK, hal::kDefaultNodeId);
+    if (sink_result.status != 0) { return sink_result.status; }
+    auto sink = std::dynamic_pointer_cast<hal::hal_frame_sink>(sink_result.value);
     PTR_NULL_CHECK(sink, "Failed to create 'preview' node");
 
     hal::pipeline pipeline;
     
-    CHECK_AND_RETURN(init_and_add(pipeline, "sensor", sensor), "Failed to add 'sensor' node");
-    CHECK_AND_RETURN(init_and_add(pipeline, "isp", isp), "Failed to add 'isp' node");
-    CHECK_AND_RETURN(init_and_add(pipeline, "scl", scl), "Failed to add 'scl' node");
-    CHECK_AND_RETURN(init_and_add(pipeline, "preview", sink), "Failed to add 'preview' node");
+    CHECK_AND_RETURN(init_and_add(pipeline, hal::make_node_name(hal::HW_TYPE_SENSOR, hal::kDefaultNodeId), sensor), "Failed to add 'sensor' node");
+    CHECK_AND_RETURN(init_and_add(pipeline, hal::make_node_name(hal::HW_TYPE_ISP, hal::kDefaultNodeId), isp), "Failed to add 'isp' node");
+    CHECK_AND_RETURN(init_and_add(pipeline, hal::make_node_name(hal::HW_TYPE_SCL, hal::kDefaultNodeId), scl), "Failed to add 'scl' node");
+    CHECK_AND_RETURN(init_and_add(pipeline, hal::make_node_name(hal::HW_TYPE_FRAME_SINK, hal::kDefaultNodeId), sink), "Failed to add 'preview' node");
 
     // scl->get_outport->set_output_crop
 

@@ -32,6 +32,14 @@
 - 尚未覆盖：直接调用 node 虚函数生命周期、media info、customer_process 及具体 adaptor 能力的并发安全，不能因为 pipeline 已加锁就声称整个 HAL 已线程安全。camera 属于 app，其自身业务状态仍要求调用方串行控制。
 - 新增 `tests/pipeline_concurrency_test.cpp` 覆盖控制竞争、查询、回调重入、stop 等待查询线程、request 线程限制及析构查询；按仓库规则尚未编译或执行。
 
+### 1.3 避免魔数
+
+- 对有业务含义、平台含义或可能调整的数字，使用语义明确的具名常量、枚举或配置项，不在调用点散落裸数字。命名应说明用途，不能只是将数字换成无含义的名称。
+- 同一个含义的值集中定义；配置、查询、绑定、解绑及校验应引用同一个定义，避免修改时逐处查找。数值相同但含义不同的参数，不应为了复用数字而共用常量。
+- 常量放在合适的职责层和最小可见范围：app 的逻辑端口分配属于 app，平台物理端口映射及硬件限制属于 adaptor/BSP，不因消除魔数而将平台细节上移到 HAL。
+- 普通计数初值、明确的零值检查等不机械地替换为常量；历史魔数随对应模块修改逐步整理，不借此扩大单次改动范围。
+- camera 当前在 camera.cpp 内集中定义 kPreviewSclOutputPort、kRecordingSclOutputPort，分别用于预览与录像的 SCL 输出配置、媒体查询及连接。后续调整逻辑输出口时，修改对应常量即可；所选端口仍须满足平台能力和占用条件。
+
 ## 2. 分层职责：已确认约束
 
 项目采用 `app → hal → hal_adaptor → bsp` 的分层架构。
@@ -269,7 +277,7 @@
 ## 14. 308G Sensor 模式适配（2026-12-08）
 
 - 当前新增 `bsp/308g/sensor_modes.h/.cpp`，复用 sv_sys 初始化系统环境，直接调用 MI_SNR_QueryResCount/GetRes 查询 Sensor 0 模式，不调用 sv_sensor::get_sensor，不设置模式、帧率或 Enable，不创建 VIF。SDK 查询是否在当前固件上支持启用前执行，仍须上板确认；失败明确返回错误，不退回伪造列表。
-- BSP 模式记录保留 SDK 编号、有效裁切宽高和整数帧率，不依赖 HAL。尺寸与 sv_vif 的 stCropRect 语义一致，不采用可能包含额外区域的 stOutputSize。
+- BSP 模式记录保留 SDK 编号、输出宽高和整数帧率，不依赖 HAL。2026-12-11 修正：模式宽高取 stOutputSize；stCropRect 描述 ROI，不作为 Sensor 输出尺寸。原先使用裁切宽高会将 4096×3072 和 3840×2160 两个档位错误合并。App 现有完整遍历策略不变，目标 3840×2160@30 应匹配该输出规格。初始化分别核对 Sensor 输出尺寸与原 sv_vif 使用 ROI 尺寸的端口记录，不混为同一规格，也不修改原库。输出 port 查询仍描述该 BSP 端口的媒体信息，与 Sensor 模式列表的语义区分。
 - 首版每个 SDK 模式枚举其最高帧率，以及 min/max 范围包含的 30fps（与最高值相同则不重复）；不宣称穷举范围内所有帧率。set_mode 只接受枚举出的完整组合，不根据 min/max 擅自接受任意帧率。
 - sigma_308_sensor 实现 get_supported_modes/set_mode/get_mode：HAL 列表按完整规格去重，同规格变体按 SDK 顺序取首项，模式编号不暴露给 app。有理数帧率按数值比较，接受 60/2 等与 30/1 等值的输入，保存为整数/1；不支持组合和查询失败不改变原选择或调用方输出。
 - 默认保留原模式 4、30fps；如 SDK 未报告此组合，get_mode/init 返回不支持，不偷偷换档。app 可以先查询列表并 set_mode，init 再将选定编号传入 sv_vif::get_instance，设置帧率并核对 VIF 的模式编号、输出尺寸和帧率记录。该核对是平台元数据检查，不是实测帧率。
@@ -284,7 +292,7 @@
 - sigma_308_scl 实现 get_output_capabilities/get_output_config/set_output_config，三个逻辑口对应 HWSCL0/1/2。参照 sv_scl 的 308G 平台规格，口 0/1 上限 3840×2160，口 2 上限 1920×1080；本适配保守提供最小 16×16、NV12 偶数对齐。范围不是任意缩放组合均可用的保证，真实硬件组合和带宽仍需板端验证。
 - 每个输出口独立使用 sv_port_out 裁切和媒体尺寸，不修改公共输入裁切。裁切坐标与宽高须偶数、至少 16×16、不越输入有效边界；全图使用零裁切缓存。允许运行中配置空闲输出口；禁止修改已连接/持有 pull 的输出口，不静默修正参数。
 - BSP 新增 scl_output.h/.cpp，负责将未连接输出口的媒体尺寸和裁切交给 sv_element。与现有 sv_scl 行为一致，此阶段保存端口配置，绑定使能时才真正应用硬件参数；不能把 get_output_config 返回的值当作实测输出。绑定/使能失败须反馈，旧 sv_element 的错误透传限制仍存在。
-- init 为三个输出口设置可查询的初始尺寸（当前均为 170×304），不创建 pull、不产生帧。app 后续将口 1 改为录像大小，口 0 不变；get_output_media_info、connect/disconnect 扩展到三个口，deinit 检查所有口已解绑。隐藏 pull 仍按输出口复用，创建时改用该口配置尺寸，不再一律使用预览大小。
+- 初版 init 曾为三个输出口设置 170×304 初始尺寸；2026-12-12 已取消，见第 20 节。app 分别配置预览口 0、录像口 1；get_output_media_info、connect/disconnect 支持三个口，deinit 检查所有口已解绑。隐藏 pull 仍按输出口复用，创建时使用该口配置尺寸，不再一律使用预览大小。
 - HAL 新增 resource_request::configure(apply, restore)，不是平台配置接口，而是通用操作记录：先登记恢复回调，再执行配置；prepare 失败或正常 release 都按申请逆序执行 restore。回调在状态锁外执行、仍持有 pipeline 控制权，遵循 request 原有线程/作用域限制。配置独占与兼容性由 app 负责，不提供通用配置共享计数。
 - camera 在修改录像 SCL 口 1 前保存原配置，具名 applyRecordingOutput/validateRecordingOutput/restoreRecordingOutput 负责设置、媒体信息检查和恢复；lambda 仅转发。恢复动作位于 SCL 申请之后、VENC/文件申请和连接之前，清理时后续连接和节点先撤回、配置再恢复，最后才撤回 SCL 及上游引用。
 - 恢复失败保留回调及配置快照、SCL 引用和剩余清理记录，feature_cleanup_status 记录清理错误，prepare 返回原始错误；不允许直接 prepare/start，release_feature 可重试。callback 捕获的节点 shared_ptr 不等于新的业务引用。正常 release 也恢复原配置；本策略要求配置口由该功能独占，不得擅自修改其他功能依赖的口。
@@ -332,9 +340,412 @@
 ## 19. 308G Sensor → ISP 逻辑连接与实际绑定分离（2026-12-10）
 
 - 已确认方向：HAL/adaptor 的逻辑连接不要求立即建立底层硬件绑定。308G 的 Sensor → ISP 在 prepare 阶段仅登记连接和输入规格，由 sigma_308_sensor 的 start/start_with 调用原 sv_vif::connect_next 建立实际绑定。不能为实现 prepare/start 分离而让 ISP 直接操作 VIF 输出。
-- 当前实现：Sensor 保存下游节点标识与 BSP 输入端点，ISP 通过平台私有 prepare_input/release_input 保存弱上游引用。prepare_input 不调用底层 connect、不伪造 sv_port_in::m_connect_port；提供固定 180 度、无裁切情况下的 ISP 输出尺寸和帧率缓存，供 SCL 准备使用。此缓存是准备配置，不是已出流或硬件生效的证明。
+- 当前实现：Sensor 保存下游节点标识与 BSP 输入端点，ISP 通过平台私有 prepare_input/release_input 保存弱上游引用。prepare_input 不调用底层 connect、不伪造 sv_port_in::m_connect_port，只登记输入来源和帧率。2026-12-11 调整：ISP 输出在 connect_next 请求对应口时，由 prepare_output 按该口配置计算尺寸与帧率，不再提前遍历全部输出口。当前仅实现固定 180 度、无裁切的规格；同一输出口多个下游共享规格，不重复覆盖，独立裁切/缩放尚未实现。未连接输出的 HAL 媒体查询返回无效状态，查询和清理不创建闲置输出口。此缓存是准备配置，不是已出流或硬件生效的证明。
 - preview_isp 不再重写输入 connect_up/disconnect_up，不再调用 MI_VIF_EnableOutputPort，也不维护 VIF 恢复标志。真实绑定复用公共 sv_element，ISP 仍维护自身 IQ 线程；ISP start 允许输入尚未实际绑定，不能同步等待出帧而阻塞随后启动 Sensor。
 - 首次 start 由 sv connect 完成输出属性配置和绑定，再执行原 VIF start；重复 start 不重复绑定。stop 复用原 VIF stop 关闭输出，保留底层绑定和逻辑登记；下一次 start 由 VIF 自己恢复输出。release 在节点停止、IQ 线程退出后拆除实际绑定并清除登记。
 - start 绑定失败时关闭 VIF，已成功的绑定作为已申请资源保留，直到失败后的 release 清理；这不是立即撤销所有硬件绑定的承诺。HAL 原有 runtime_failed 规则要求 release 后重新 prepare。原 sv_graph 不返回 VIF 启停结果、原 sv_port_in 拆链不透传 MI 解绑失败的限制仍存在，不宣称底层错误已全部捕获。
 - 当前只延迟 Sensor → ISP 这一条源头连接；ISP → SCL、SCL 下游仍可在 prepare 中建立底层连接，源头未接通时不向它们交付 Sensor 图像。共享节点/边引用与运行引用仍由 HAL 管理，复用同一逻辑边不会重复调用平台登记。运行中新增 Sensor 下游尚不支持，不扩大本轮范围。
 - 不修改 HAL 通用接口、原 sv_element 或其他应用。不新增帧拷贝、像素队列或 pull。尚未编译、未执行测试、未上板；须由 Docker/板端检查 prepare 不出流、首次 start、stop/start、未 start 即 release、prepare/start 失败清理及预览/录像共享引用。
+
+
+## 20. SCL 创建与业务端口配置分离（2026-12-12）
+
+- 工厂只创建无尺寸参数的 sigma_308_scl；构造及 init 不写入预览、录像宽高，不统一配置各口裁切。init 仍准备 NV12 类型、端口深度及既有缓冲对齐属性，不创建 pull。
+- 沿用 sv_element 的默认媒体信息继承行为：尚未显式设置宽高的输出口在输入已连接后继承输入尺寸。该默认值是可查询的有效配置，不是已经完成硬件使能的证明，也不保证满足每个输出口的硬件尺寸限制；使用前须按能力显式配置。不新增 HAL 接口或零尺寸清空约定。
+- camera::configurePreviewOutput 在预览 prepare 内显式配置口 0：完整输入、170×304。configureRecordingOutput 显式配置口 1：完整输入、录像配置指定的尺寸。端口编号和用途由 app 选择，不由 SCL 工厂决定。
+- configureSclOutputPort 负责按口查询能力、保存旧配置，并登记 applySclOutputPortConfig/restoreSclOutputPortConfig。即使目标尺寸与默认相同也显式设置；apply 核对输出媒体尺寸，录像额外核对帧率。裁切仍经 scl_output_config 指定，具体坐标、范围和对齐交由 adaptor 校验。当前预览及录像选择全图，不在本轮新增业务裁切策略。
+- 失败回退或正常 release 时，先释放该功能的下游节点和连接，再恢复该口原裁切与尺寸，最后撤回公共上游申请。原先隐式继承的配置按查询到的有效尺寸恢复，不保证恢复为内部“未显式设置”的表示；不因一口配置或恢复而覆盖其他口。底层已使能端口仍受第 17 节限制，恢复失败保留清理记录，不绕过 sv_element 操作硬件。
+- tests/camera_lifecycle_test.cpp 改为按口保存配置，覆盖默认尺寸不等于预览尺寸、显式预览配置、双口尺寸隔离、预览准备失败恢复，以及录像失败恢复原有 ROI 和输出尺寸。测试使用软件替身，不能证明真实 SCL 裁切或缩放效果。
+- 本轮仅静态检查，未编译、未运行测试、未上板。后续由用户 Docker 编译，检查预览口 0 的 170×304、录像口 1 的独立配置及失败恢复；实际裁切效果另需板端验证。裸码流文件节点和音频/MP4 不在本轮范围，录像准备仍会在缺失的文件节点处失败。
+
+
+## 21. 多实例、统一身份及旋转显示：分步设计（2026-12-12）
+
+### 21.1 已确认的方向
+
+- 同一模块类型允许创建多个 HAL 逻辑实例，不引入 subnode；一个实例可以组合多个 BSP 对象，但不能默认同类模块必须合并成一个 HAL node。
+- 节点统一以类型和逻辑 id 标识，名称由 HAL 普通函数生成；id 不直接代表 SoC dev。创建、查找、登记后续使用同一个身份规则。factory 负责创建，pipeline 负责业务复用。
+- 名称生成与平台支持查询分离；查询不预留资源，创建必须重新校验。创建结果须能区分不支持、资源占用及创建失败，节点 init 错误仍在初始化阶段反馈。
+- adaptor 可以共享物理资源，但必须保证各逻辑实例的配置与生命周期不相互破坏；不能保证时明确拒绝。优先复用 BSP 已有的 device 生命周期管理，不维护矛盾的重复计数。具体资源分配方案尚未实现。
+- 显示端提供旋转状态、当前配置和建议尺寸；camera 通过轮询或通知获知变化，并在其控制流程中协调 SCL、显示端及失败恢复。显示节点不直接修改 SCL，状态回调不直接重配硬件，不影响录像等其他分支。
+
+### 21.2 分步实现与检查点
+
+1. 统一身份基础：定义 node_id、make_node_name 并增加独立测试。本轮已写入代码，仅静态检查，未编译和运行。
+2. 工厂接口：增加按类型和 id 的支持查询、带状态的创建结果，迁移各平台工厂并保留旧调用的临时转发；本轮已写入代码，仅静态检查。app/pipeline 的新接口迁移归入下一步；先如实报告现有支持范围，不伪造多硬件实例能力。
+3. pipeline/app 接入：创建、查找、登记和连接统一使用上述身份，保留节点、连接、运行申请的管理规则和失败回退。本轮已写入代码，仅静态检查，见第 21.5 节。
+4. 308G 多实例：检查 sv_element 的 device/channel 所有权、全局 HWSCL 分配与绑定限制；确定并实现 SCL 实例分配、兼容性校验和局部失败清理。此步需要先对齐实际 dev 映射，不能凭 id 猜测。
+5. 旋转显示 HAL：已定义通用显示基类及物理分辨率、建议输入尺寸、旋转状态查询，linux_fb 继承该基类；实际输入尺寸沿用 port media_info。本步先完成查询契约，不加入期望输入尺寸设置，详见第 21.10 节。
+6. 308G 显示适配：实现上一步接口，保持图像处理与显示职责边界。
+7. camera 协调：先用轮询发现方向变化，在串行控制流程中重配预览端口与显示端，处理停启、失败恢复和重复方向变化；通知方式按需要后续加入。
+
+每一步独立复核、向用户对齐进度后再进入下一步。第 2 至 7 步是任务方向，不代表具体接口及实现细节已全部确定。原计划中的码流文件、音频及 MP4 仍是后续独立任务，本轮不顺带实现。
+
+### 21.3 本轮实现边界
+
+- hal/hal_node_identity.h/.cpp 提供 node_id（uint32_t）和 make_node_name(type, id)，已知类型按固定前缀生成名称；未知或非法类型返回空字符串，不依赖平台。
+- tests/node_identity_test.cpp 覆盖不同类型、不同 id、最大 id 及无效类型，并接入 CMake 的独立测试目标。
+- 现有 factory、node 对象、pipeline 和 app 尚未迁移；因此新增命名规则暂未用于实际链路，不宣称多实例资源隔离已经实现。
+- 按项目规则未编译、未运行测试、未上板，静态检查不等于测试通过。
+
+
+### 21.4 工厂支持查询和创建结果（第 2 步）
+
+- node_factory::query_node_support(type, id) 为平台实现的只读支持查询，不分配资源、不承诺资源当前可用。create_hal_adaptor(type, id) 为 HAL 统一创建入口，校验类型和支持情况后调用受保护的 create_node(type, id)。未知/非法类型返回 INVALID_ARGUMENT，不支持的组合返回 UNSUPPORTED，不能自动换成 id 0。
+- node_creation_result 提供 status 和 value。成功必须有未初始化节点，失败必须为空；平台返回成功但节点为空时改为 CREATION_FAILED，错误结果附带节点时清空。创建中的 bad_alloc 转成 NO_MEMORY；其他异常仍传播，不将未知异常伪装成普通不支持。
+- 新增 RESOURCE_BUSY、NO_MEMORY、CREATION_FAILED 状态，保留已有状态数值。RESOURCE_BUSY 表示平台资源占用或配置冲突，区别于 pipeline 控制操作竞争的 WOULD_BLOCK；本轮只提供错误表达，尚未实现 308G 资源冲突检测。资源在 init 阶段申请时，错误仍在 init 返回。
+- sigma_308_factory 只支持默认 id 0 的 Sensor/ISP/SCL/frame_sink/linux_fb/VENC；test_factory 只支持默认 id 0 的 Sensor/ISP/SCL/frame_sink；hisi_factory 尚无实现，所有合法组合均不支持。默认 id 的逻辑映射未改变，没有向尚未适配的多实例返回虚假的成功。
+- 临时保留单参数 create_hal_adaptor(type)，转发到 kDefaultNodeId 后仅返回指针。现有 app/demo、camera 仍经此入口创建，详细工厂错误尚不能透过原 pipeline 指针创建回调传递；下一步处理，不宣称 app 已能获取详细创建错误或节点已记录类型/id。
+- 更新 camera_lifecycle_test 的工厂替身以匹配接口；新增 node_factory_test，检查创建时再次校验、不支持 id 不回退、查询无创建副作用、未初始化新对象、错误结果一致性、资源冲突反馈、内存失败和旧入口转发；test_sensor_test 补充真实 test_factory 的支持范围与新接口创建检查。均未编译或运行。
+- 同类型同 id 重复创建仍生成新 HAL 对象，不在 factory 缓存或自动复用。平台设备独占、跨 factory 资源冲突保护仍需后续实现；现阶段不能安全地将重复默认实例当作独立硬件同时初始化。pipeline 的同名复用规则仍保留。
+- 本轮仅静态检查，不编译、不上板，不改动 sv_element、设备分配、绑定方式或 app 业务配置。下一步才迁移 pipeline/app 的身份与错误传递，并移除临时旧入口。
+
+
+### 21.5 pipeline/app 的统一身份与创建错误传递（第 3 步）
+
+- node_creation_result 移到 hal_node_identity.h，供工厂及 pipeline 创建回调共用；pipeline 不包含工厂接口头文件、不持有工厂对象，不改变两者独立的职责。
+- resource_request 新增 acquire_node(type, id, node_result_creator) 和按两端类型/id 连接的 connect；pipeline 新增 get_node(type, id)。内部统一使用 make_node_name 作为原节点表及连接表的名称，不新增第二套引用计数。保留字符串、自定义软件节点入口，供原有通用测试和直接节点管理使用；调用方不得用自定义名称冒充其他类型/id，节点本身尚未持有不可变类型/id，不宣称已经防止所有错误回调或名字冒用。
+- acquire_feature_node 在首次创建时接收 status/value，工厂失败直接返回原 HAL 控制状态；错误结果携带对象时在状态锁外释放，成功但为空返回 CREATION_FAILED。原 HAL 控制状态均在 int8_t 可表示范围内，回调不得返回任意平台错误码。申请已存在节点仍不重复创建，资源共享及清理顺序不变。
+- camera 按角色集中定义 Sensor、ISP、SCL、显示、录像 VENC 和文件的逻辑 id（当前均为默认 id），申请、查询和连接均引用相同定义。节点名称分别成为 sensor_0、isp_0、scl_0、linux_fb_0、venc_0、bitstream_sink_0；preview/recording 是功能名，保持不变。
+- createCameraSensor 和 createRecordingEncoder 返回带状态的结果，保留工厂错误以及模式查询、选择、设置和编码配置错误，不再统一降为 UNSUPPORTED。准备失败仍通过现有机制撤回本次申请。
+- 删除工厂单参数临时转发入口；camera、旧 demo 及相关测试调用显式传 id。旧 demo 的直接登记也使用统一名称生成，检查工厂创建状态。此项仅接口迁移，不重新设计旧 demo 的四阶段逻辑。
+- pipeline_resource_test 增加统一身份查询、共享节点/连接、按功能释放、具体创建错误保留与自动回退、无效类型拒绝的用例；camera_lifecycle_test 增加工厂资源冲突反馈及清理后重试。CMake 为使用 pipeline 的测试目标补入 hal_node_identity.cpp。
+- 本轮未编译、未运行测试、未上板，仅静态检查；不修改 308G 物理资源分配，仍只支持既有 id 0，不保证独立工厂重复创建同一 id 的硬件隔离。下一步先对齐两个 SCL dev 的实际资源映射，再实现第 4 步，不能直接假定 id 1 对应某个 dev。
+
+
+### 21.6 308G 双 SCL 实例（第 4 步，先完成 adaptor/BSP）
+
+- 用户已确认固定分配：SCL id 0 对应 ISP realtime0 dev，使用 HWSCL1/2，逻辑输出口 0/1；SCL id 1 对应 RDMA0 dev，使用 HWSCL0，逻辑输出口 0。逻辑 id 不直接等于 MI dev 编号。此分配替代此前单实例占用全部三个 HWSCL 的实现，第 15、17 节的单 SCL 三口描述属于历史布局。
+- sigma_308_factory 对 SCL 支持 id 0/1，其他节点仍只支持既有默认 id。sigma_308_scl 按 id 决定端口数量、输入绑定方式及输出限制：realtime 口 1 最大 1920×1080，其余有效口最大 3840×2160；不保证范围内任意硬件组合均可用。裁切、尺寸、对齐、pull 复用和端口越界检查均针对本实例。
+- 新增 bsp/308g/scl_instance.h/.cpp，进程内统一固定 HWSCL 分配，并串行执行本封装中的 sv_scl 获取及释放。用弱引用登记每类正在持有的 channel，防止同一逻辑 SCL 被多个 adaptor/factory 重复初始化；冲突在 init 返回 RESOURCE_BUSY，创建 HAL 对象本身不预留硬件。sv_element 继续负责 device 及 channel 分配和回收，不修改原框架。
+- adaptor 持有资源封装及 BSP 引用，清理先撤回端点和 pull，再释放自身 BSP 引用，最后释放资源封装。init 后续失败通过局部对象逆序析构释放；如果外部端点仍持有 BSP 引用，弱引用登记仍拒绝重新申请。不得在本封装以外并发操作 sv_scl_dev 或修改 g_hwscl；这不是整个原框架全局线程安全的保证，也不支持与其他应用同进程代码混用原资源分配。
+- pull 名称增加逻辑 SCL id，避免两个 dev 的相同 channel/port 编号产生重名。本轮不增加像素拷贝或新队列。
+- 原 sv_scl 初始化、析构及 sv_graph 单节点工具仍有 SDK 错误未完整透传的边界；异常析构和第三方持有 BSP 对象时的并发访问不在本封装的完整保证内。尚未编译或上板，不宣称两个 dev 的启停隔离及资源回收已验证。
+- 本轮只完成 adaptor/BSP，camera 尚未迁移：仍将录像配置到 scl_0 口 1 的 4K 请求会明确失败（该口现在对应 HWSCL2）；预览暂仍使用 scl_0 口 0。下一小步把预览改为 scl_0 口 1，把录像改为 ISP 口 1 → scl_1 口 0，不能在当前中间状态宣称录像准备可用。
+- 待 Docker/板端验证：两实例端口数量及越界拒绝、ISP realtime/framebase 两种绑定、独立裁切与尺寸、同 id 重复 init 被拒绝、释放后重新申请、部分初始化失败后重试、只释放一路不影响另一路。camera 迁移完成后再验证预览/录像组合及动态增删；裸码流文件节点仍为后续独立任务。
+
+
+### 21.7 camera 双 SCL 拓扑（第 4 步，app 接入）
+
+- camera 为预览和录像分别定义 kPreviewSclId=0、kRecordingSclId=1；预览为 ISP 输出口 0 → scl_0 输入口 0 → 输出口 1 → linux_fb，录像为 ISP 输出口 1 → scl_1 输入口 0 → 输出口 0 → VENC → bitstream_sink。Sensor、ISP 和 Sensor→ISP 的连接仍由两个功能共同申请，SCL 及其下游各自管理。此项替代第 20 节及第 21.6 节所述 camera 中间布局。
+- app 仅选择逻辑实例及端口，不引用 adaptor 的物理设备、HWSCL 或绑定类型。configureSclOutputPort 显式接收逻辑 SCL id，配置、查询、恢复回调均使用同一实例，预览为 170×304，录像按 recording_config 配置（默认 3840×2160、30fps）。
+- 保留按申请操作逆序回退的流程。有效旧配置仍执行恢复；若输出默认继承了超过端口能力的尺寸（例如 scl_0 口 1 继承上游 4K），且该节点只有当前功能一个申请，则不重新写入无效默认尺寸，继续拆链及 deinit。若还有其他功能申请则返回错误并保留清理记录；不能以此跳过有效共享配置的恢复。该判断在 pipeline 释放控制权内查询引用快照，不修改 HAL 的计数规则。
+- tests/camera_lifecycle_test.cpp 的软件替身提供两个 ISP 输出和两个独立 SCL 实例，按实例检查输出口数量、尺寸限制。检查录像通过 ISP 口 1 接入、双路尺寸隔离、两种顺序释放不停止另一功能、录像失败恢复有效 ROI 配置，以及预览默认尺寸超限时通过反初始化释放。软件替身允许动态连接，不能证明 308G 的动态连接支持。
+- 当前平台边界：sigma_308_isp::connect_next/disconnect_next 仍拒绝 m_running 状态下的新增或拆除连接。双 SCL 方案新增独立 ISP→SCL 边，因此运行预览后再 prepareRecording、或公共 ISP 仍运行时 release 某一路，可能返回 INVALID_STATE 并保留清理记录。后续须单独设计 ISP 空闲输出口的动态连接与停止后拆链，不擅自停止公共 ISP，也不绕过原 sv_element 操作硬件。
+- main 原有“先准备两项、再启动两项，结束先全部停止、再释放”的调用顺序未改。308G 工厂仍未提供 bitstream_sink 实现，录像实际准备仍会在文件节点处失败；本轮不顺带实现码流落盘。不能声称板端录像或动态双路操作已经打通。
+- 仅执行静态检查和 git diff --check；未编译、未运行测试、未上板。待 Docker/板端验证双路 ISP 输出绑定、独立启停、释放与重新申请、部分失败后的资源回收；动态 ISP 和码流文件节点完成后再验证运行中增删及实际录像。
+
+
+### 21.8 ISP → SCL 延迟绑定及独立分支释放（2026-12-12）
+
+- 用户确认：prepare 只登记 ISP→SCL 并传递媒体规格；对应 SCL start 时调用原 sv_port_out::connect_next 建立实际连接；stop 停本分支并保留连接，release 拆除实际绑定及逻辑登记。不通过停启公共 ISP 实现分支增删，不修改 HAL/app 接口和原 sv_element。
+- sigma_308_isp 用 m_connections 记录下游 HAL 节点及两端口，m_outputs 保留已经准备的 BSP 输出规格。get_output_media_info 以逻辑申请为依据，不要求已经实际绑定。运行中允许准备空闲输出口；向已有逻辑消费者所在口追加不同连接仍返回 WOULD_BLOCK。相同逻辑边继续由 HAL 统一复用、计数，不重复执行平台登记。
+- sigma_308_scl 实现 prepare_input/release_input，用弱引用登记上游，不写入 sv_port_in::m_connect_port。prepare_input 为未配置的 SCL 输出保存默认媒体尺寸和帧率，供既有下游配置/绑定流程使用；不使能 ISP 输出，不建立 ISP→SCL 硬件边。SCL 输入媒体查询取已登记上游，输出媒体查询取本口配置，不能把查询成功当作已出流。
+- start/start_with 共用 start_inner：检查逻辑输入，恢复自身 channel，启动本口隐藏 pull，最后执行 bind_input。实际绑定类型仍由 SCL 实例决定（realtime 或 framebase）；已有同一输入绑定时复用，不重复 connect。start 失败尝试 stop 本分支，不清除逻辑记录，依照 HAL runtime_failed 契约须 release 后重新 prepare。
+- release_input 要求 SCL 已停止、输出下游及 pull 已清除；若实际输入已连接，先核对来源，再调用原 disconnect_inport。若绑定失败留下了已使能但没有消费者的 ISP 输出口，调用原公开 complete_disconnect 收尾，使端口使能缓存与关闭动作一起更新；关闭失败保留登记并返回失败，允许 release 重试。仍有其他消费者时不关闭该输出口。ISP 仅在 release_input 成功后撤回自己的逻辑连接记录。
+- 原 sv_port_in::disconnect_inport 不透传 disconnect_up/MI_SYS_UnBindChnPort 的失败；sv_graph 单节点工具也不透传全部 SDK 启停状态。这些限制仍存在，不能声称所有硬件失败均可准确识别。绑定函数内部发生异常、SDK 失败后遗留部分硬件状态、实时与 RDMA 同时使用的兼容性仍须板端验证。
+- 当前实现只适配支持 prepare_input 的 ISP 下游（目前为 SCL）；未实现该登记能力的下游明确失败，不退回 prepare 阶段实际导通。运行中的既有软件 pull 订阅增删仍未扩展。ISP 的输入来源不能在运行中更换。
+- 本轮仅静态审查和 git diff --check，未编译、未执行测试、未上板；已有 camera 软件测试不能验证这次真实 adaptor 的 SDK 行为。后续 Docker/板端须检查：未 start 即 release、首次启动、stop/start 不重复绑定、预览运行时准备录像不新增 ISP 硬件边、启动录像才绑定独立口、任一路释放不关闭另一口、绑定失败清理及释放重试、全部释放后重新准备。
+- 此节替代第 19 节“仅延迟 Sensor→ISP”和第 21.7 节“ISP 运行中一律禁止增删”的实现描述。main 仍保留先准备两项再启动的入口，码流文件节点尚未实现，本轮不宣称板端录像已打通。
+
+
+### 21.9 308G 裸码流文件节点（2026-12-12）
+
+- 用户确认首版同步保存裸码流，不新增写盘线程或队列。沿用 VENC 的取流、缓冲和软件分发能力，文件节点从回调中直接写入 H264/H265/MJPEG 字节，不解析后缀、不修改编码数据；同步慢写会阻塞原 VENC 取流线程，不能保证慢卡场景不丢帧。
+- 新增 bsp/308g/raw_bitstream_file.h/.cpp：独立于 SDK 的同步文件写入器，互斥保护路径、fd、接收状态和错误状态；set_path 不创建文件，start 通过 O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC 排他创建，不覆盖或追加已有文件。write 处理短写和 EINTR；首次错误停止接收并记录录像不完整，已部分写入的文件保留供排查，不尝试补齐被拒绝的后续码流。
+- stop 等待正在执行的同步写入结束，再 fsync、close。写入、同步或关闭出错时，首次 stop 返回失败，阻止换路径和重启；再次 stop 只确认资源已清理，不代表原录像完整。Linux close 返回错误时不重试同一个描述符，避免误关复用后的 fd。新一次成功 start 重置本次错误状态；错误日志保留。此语义是已确认的错误反馈及清理重试约定，不承诺修复损坏录像。
+- 新增 bsp/308g/bitstream_file.h/.cpp，继承公共 sv_element_customize，提供 1 个软件输入、0 个输出，仅接受 H264/H265/JPEG subtype。start 才打开文件并打开回调入口；stop 前由 pipeline 先停止 VENC，避免原 sv_element 的 m_started 在回调与控制线程间并发读写。同步处理期间不保存 buffer 裸指针、引用或额外副本；停止文件锁与写入共用，返回后不再使用本次文件。
+- 原 sv_render_file 在构造时打开文件，文件状态私有且没有写入/收尾错误反馈、排他创建及换路径接口，因此此处复用 sv_element_customize 的端口和分发机制，在本项目独立实现文件操作，不修改原 sv_render_file。
+- 新增 hal_adaptor/sigma/sigma_308_bitstream_sink.h/.cpp 实现 HAL 路径和生命周期接口，通过软件输入端点接收 VENC 回调。m_active 包括启动/停止失败后的待清理状态；stop 失败保留该状态供重试，成功后才允许换路径、拆链和 deinit。输入 media_info 的像素格式返回 UNKNOWN，不把编码码流标成 NV12。路径可在 init 前后设置，init 本身不打开文件。
+- sigma_308_factory 对 HW_TYPE_BITSTREAM_SINK、默认 id 0 返回支持并创建该 adaptor；不支持的 id 继续明确拒绝。原 camera 已负责 /sdcard 或 /tmp 目录选择、按编码格式生成文件名及四阶段调用，本轮不修改 app 调用或 HAL 接口签名，仅在 hal_bitstream_sink.h 注释中明确首次错误与清理重试成功的区别。新增文件由 hal_demo2.mk 已有递归源码收集，无需额外链接库。此实现替代此前“308G 无码流文件节点”的状态描述。
+- tests/raw_bitstream_file_test.cpp 接入 CMake 独立测试目标，不依赖 SDK；覆盖路径校验、设置路径不创建、排他创建防覆盖、二进制字节原样写入、换路径、缺失目录，以及子进程通过 RLIMIT_FSIZE 制造真实短写/写入失败后的首次 stop 错误及再次清理。测试尚未编译或执行，不可描述为已通过。
+- 本轮仅静态审查、源码收集检查和 git diff --check，未编译、未执行测试、未上板。待用户 Docker 编译与板端检查：预览+4K H264 写盘、文件非空且可解码、Ctrl+C 收尾、重复录制不覆盖文件、目录不可写/存储满错误及清理重试、释放录像不影响预览。H265/MJPEG 保存路径也需分别验证。VENC stop 只保证停止交付，不保证排空硬件尾帧；本轮不新增该保证，也不包含音频或 MP4。
+
+
+### 21.10 通用显示查询接口（第 5 步，2026-12-14）
+
+- 已确认：HAL 定义显示查询能力，adaptor/BSP 查询实际平台状态，app 兼容支持与不支持旋转查询的实现。新增 hal/hal_display.h，hal_display 继承 node，hal_linux_fb 改为继承 hal_display；不新增独立 rotate_disp 节点，不改变现有 factory 类型、节点身份或 pipeline 管理规则。
+- display_size 表示像素宽高；get_panel_size 返回面板自身的物理像素分辨率，不随方向交换宽高。display_rotation 表示相对于面板正常方向顺时针的 0/90/180/270 度，不等于 ISP/SCL 图像旋转设置。
+- get_rotation 查询实际方向；CONTROL_UNSUPPORTED 表示无法查询，不能据此认定屏幕物理上不能旋转。支持查询但本次读取失败须返回其他错误，不能伪装为不支持或成功的 0 度。app 的后续策略为：不支持时使用业务默认方向并停止轮询；暂时失败时保留现有配置，稍后重试。本轮仅定义契约，尚未实现 camera 策略。
+- get_recommended_input_size 按当前方向、显示区域和平台限制提供建议输入尺寸；建议不代表当前输入，也不保证上游 SCL 支持。实际输入继续从输入 port 的 media_info 查询，不额外保存第二份当前输入尺寸。本轮不增加尺寸设置或旋转设置接口，后续如需要须另行确认。
+- 三个查询接口默认返回 CONTROL_UNSUPPORTED，便于现有显示 adaptor 保持兼容；这不代表 308G 已实现查询。初始化后及运行中可以查询，具体平台可允许更早查询；成功时替换输出，尺寸必须非零，失败保持输出不变。查询是各次调用时的状态快照，多次查询之间方向可能变化，不承诺跨接口的一致快照。实现方须保护自身状态与平台读取的并发访问，不能借用 pipeline 控制锁代替节点内部同步。
+- 显示查询不修改上游节点、链路或运行状态。camera 后续负责轮询、核对 SCL 能力、协调预览重配置及失败恢复；显示节点不直接回调 SCL 自动改尺寸，也不因预览方向变化擅自修改录像分支。
+- 本轮仅新增 HAL 定义、调整 linux_fb 继承关系及更新本规则；未修改 308G adaptor/BSP 和 camera，未编译、未运行测试、未上板。下一步先核实平台的屏幕方向查询来源，再实施第 6 步，不能用固定方向假冒真实查询能力。
+
+
+### 21.11 308G 屏幕方向查询（第 6 步的第一小步，2026-12-14）
+
+- 用户确认查询来源为 /sys/devices/platform/soc/soc:gpio_keys/LcdSwitch_state，驱动值经板端实测修正为 0 表示竖屏、1 表示横屏（此前参考应用注释的映射相反）；HAL 暂按竖屏 ROTATION_0、横屏 ROTATION_90 映射，顺时针约定须上板核对实际安装方向。驱动只提供两个开关状态，不宣称能够识别四个方向。
+- 新增 bsp/308g/screen_orientation.h/.cpp，独立于 SDK 与 HAL，通过 open/read/close 直接读取驱动，不运行 shell、不依赖 sv_stream_demo。每次调用使用自己的 fd、局部状态，不依赖 framebuffer 初始化或显示线程，可在初始化前及运行时查询；调用方仍须保证 adaptor 对象本身存活。
+- 文件不存在或父路径不存在返回 unsupported；权限、读取、关闭失败及异常内容返回 failed，保持输出不变。读取处理 EINTR 和分段读取，文本长度设固定上限，只接受首尾可带空白的单个 0/1，拒绝空内容、驱动负错误值及多余字符；不使用 atoi 将无效内容误判为 0。Linux close 失败不重试原 fd。
+- sigma_308_linux_fb 覆盖 get_rotation，将 BSP 结果映射为 HAL CONTROL_OK、CONTROL_UNSUPPORTED 或 CONTROL_INVALID_STATE。失败不改变输出，不伪装为 0 度；本轮未增加通用 I/O 错误状态，暂用 INVALID_STATE 表示读取失败。方法不访问 m_bsp 或 m_running，轮询不与 framebuffer 生命周期共享可变状态。
+- 新增 tests/screen_orientation_test.cpp，使用真实临时文件检查两种方向、首尾空白、文件缺失、空内容、非法数字/字符、多状态、超长内容及读取目录失败，并检查失败保持输出；接入 CMake 的 SDK 无关测试目标。按全局规则未编译、未运行，不能宣称测试已通过。
+- 本轮未实现面板尺寸或建议尺寸查询，未改变图像显示、SCL、camera 或原 sv_element。第 6 步尚未全部完成，第 7 步尚未开始。仅做静态检查；后续须由用户 Docker 编译并在板端检查两种屏幕位置返回值、真实方向约定、节点缺失和读取失败行为。
+
+
+### 21.12 308G 面板尺寸与建议输入尺寸（第 6 步的第二小步，2026-12-14）
+
+- 用户确认：显示节点建议完整显示区域，camera 决定画面比例及业务留白；不能在 adaptor 写死 170×304 的预览业务尺寸。面板像素尺寸与显存 stride、虚拟分辨率、毫米尺寸及业务预览区域不同。
+- 新增 bsp/308g/display_geometry.h/.cpp，通过独立的只读 fd 和 FBIOGET_VSCREENINFO 查询本板 framebuffer 可见区域 xres/yres，不访问 linux_fb 对象的 fd、缓存或线程状态。该板驱动正常方向下可见区域对应面板原生像素尺寸，屏幕开关不修改此坐标系；查询拒绝非正常 variable.rotate，避免把驱动旋转后的尺寸当成原生尺寸。此平台映射假设仍须板端验证，不能推广到任意 framebuffer。
+- sigma_308_linux_fb 实现 get_panel_size，成功返回正常方向像素尺寸，失败返回 INVALID_STATE 并保持输出。实现 get_recommended_input_size：查询真实屏幕方向与面板尺寸，90/270 度交换宽高，再按 NV12 的偶数宽高要求向下对齐；结果必须非零。不预留 UI 区域、不强制 16:9、不修改上游配置，也不保证 SCL 支持该尺寸。
+- 旋转查询不支持或暂时失败时，建议尺寸查询传递对应错误，不以默认方向假冒实时建议；app 后续可对不支持平台采用业务固定尺寸。查询在初始化前及运行中均可调用，各次读取使用局部对象和独立 fd；多次查询不保证是同一时刻的快照，方向变化后的重配协调属于 camera 的后续职责。
+- 本轮不改变当前显示、连接、SCL 或 camera；现有图像显示仍沿用原流程。新增 BSP 源码由 hal_demo2.mk 的目录收集规则自动纳入，无需修改构建文件。仅静态检查和 git diff --check，未编译、未执行测试、未上板。
+- 第 6 步三个 HAL 查询接口已具有 308G 代码实现，尚待 Docker/板端验证：面板原生尺寸、开关与角度映射、竖横建议尺寸、异常失败及现有显示回归。第 7 步 camera 轮询和停启重配尚未开始；不能将本步描述为应用已支持自动旋转预览。
+
+
+### 21.13 camera 屏幕方向轮询（第 7 步的第一小步，2026-12-14）
+
+- 用户确认本轮仅轮询、记录方向变化，不重配 SCL、显示或 pipeline。新增 camera::pollDisplayRotation，由 main 的原循环按具名 kDisplayPollInterval（100ms）调用；与其他 camera 控制操作同在主线程串行执行，不新增后台线程，也不扩大 camera 的线程安全承诺。
+- 仅预览已准备时允许查询；经 pipeline 获取显示节点并调用 hal_display::get_rotation。首次成功记录初始方向，后续方向变化时记录新方向；连续相同方向不重复打印。查询结果仅作为观测记录，不能解释为当前图像已经完成对应旋转。
+- CONTROL_UNSUPPORTED 后记住不支持状态，后续轮询不再调用节点，直到重新准备预览。其他失败保留原方向，后续继续读取；日志仅在错误状态变化或恢复时输出，避免每 100ms 重复刷屏。不支持或读取失败不使 main 退出，不停止预览或录像。
+- resetDisplayRotationQuery 为具名复位步骤，在新一次预览准备成功和 releasePreview 时清除查询状态；重复 prepare 已准备功能不复位。release 开始后预览已不允许轮询，清理失败仍沿用原有 release 重试规则。记录使用 known 标志区分未查询与真实 0 度，不以初始枚举值冒充查询结果。
+- tests/camera_lifecycle_test.cpp 补充显示查询替身与用例：未准备/已释放拒绝、只查询一次不支持实现、重新准备后重新检测、临时失败可重试、方向变化后继续查询、轮询不触发任何节点配置或生命周期操作。测试尚未编译或执行。
+- 本轮修改 camera.h/.cpp、main.cpp、上述测试及本规则；静态检查和 git diff --check 不等同于编译或上板通过。第 7 步的停启、拆链、重配及失败恢复仍未实现，目前转动屏幕只产生方向日志，不会改变预览图像尺寸。
+
+
+### 21.14 camera 预览尺寸重配置与失败恢复（第 7 步的第二小步，2026-12-14）
+
+- 用户确认复用 preview 的 release/prepare/start，暂不新增 pipeline 局部拆链接口。pollDisplayRotation 在首次观测及后续轮询中计算目标尺寸，检查通过且与已保存尺寸不同时才重建预览；不等待下一次旋转事件才处理开机横屏。此节替代第 21.13 节“轮询只记录、不重配置”的阶段行为。
+- camera 用具名常量保留原预览的 170:304 业务比例，横屏交换比例；按显示建议区域与 SCL 最大能力内接计算尺寸，向下满足 NV12 偶数及 SCL 对齐要求，并核对最小尺寸。默认 170×320 区域得到 170×304，横屏 320×170 得到 304×170。相同尺寸不拆链，建议查询不支持时保留固定预览；其他查询或参数错误在拆链前返回，不改变现有资源。该策略不动态修改公共 Sensor 模式或裁切，只沿用完整输入缩放。
+- buildPreviewOutputConfig 为具名计算/检查步骤，m_preview_output 保存预览业务申请的配置，m_display_rotation 保存真实观测，m_preview_running 单独记录成功启停状态，不能将屏幕方向观测等同于图像旋转已生效。建议尺寸生成后再次读取方向，若与首次方向不同返回 WOULD_BLOCK，等下次轮询；这不保证方向不会在重建期间再次变化，后续轮询继续协调最新状态。
+- reconfigurePreview 保存原配置和运行状态，先 releasePreview，再以新尺寸 preparePreview，原来运行时才 startPreview；原来只是准备的预览不会被自动启动。预览专属 SCL、pull、FB 可能重新申请，成本高于局部重配；公共 Sensor/ISP 及其连接仍由 pipeline 的功能申请和运行申请保护，不能通过整图 stop/clear 完成重配置。录像配置和运行请求不变，真实硬件是否完全无扰动仍须上板验证。
+- 新准备或启动失败时，restorePreview 先释放失败尝试，再按保存的旧尺寸重新准备，并按原状态启动。清理失败立即停止恢复，保留 pipeline 的未完成清理记录；旧配置仍保存，不继续创建新链路。日志分别记录目标失败及恢复结果，不将恢复成功当作本次修改成功。
+- 任一已开始拆建的失败都会记录 m_preview_reconfiguration_error，暂停自动重配，包括旧预览已成功恢复的情况，避免 100ms 轮询反复拆建。轮询返回原始修改错误；清理/恢复错误通过日志及 pipeline 原有清理记录反馈。调用方显式 releasePreview 清理，再 preparePreview 后重新尝试；暂时查询错误不设置此阻断。release 和 prepare 的原有失败清理契约继续适用。
+- configurePreviewOutput 改为应用保存的业务配置；成功显式释放后恢复默认竖屏配置。内部重建在释放后写入目标配置，恢复时写入旧配置；轮询不因内部 prepare 复位而丢失本次真实方向观测。main 仍串行轮询，不新增线程；camera 控制接口仍要求调用方串行调用。
+- camera_lifecycle_test 增加建议尺寸替身和用例：首次横屏自动重建、保留 170:304 比例、录像运行时不停止公共源和录像节点、准备失败恢复旧尺寸、失败后不循环拆建、未启动预览重建后不自动启动、建议尺寸非法时不拆链、停止失败保留清理并允许显式重试、新链路及旧链路启动均失败后仍可清理。旧的仅方向查询测试继续验证尺寸建议不支持时不改链路。上述测试均未编译或运行。
+- 本轮只静态检查和 git diff --check，未编译、未执行测试、未上板。第 7 步已有代码，但仍须 Docker 编译及板端验证：开机横屏、来回旋转、仅预览/预览加录像、准备状态旋转、失败恢复、Ctrl+C 清理及资源再申请。尺寸交换不等于像素旋转已正确；FB 保留现有映射行为，旋转显示方向与实际面板安装、SDK 动态解绑和公共资源隔离仍属待验证项。
+
+
+### 21.15 屏幕开关方向映射修正（2026-12-14）
+
+- 用户板端实测：横放时 LcdSwitch_state=1，竖放时为 0。此前参考另一应用注释得到的映射与实际相反，导致横放请求 170×304、竖放请求 304×170。
+- screen_orientation.cpp 修正为 0→portrait、1→landscape，头文件及 screen_orientation_test 同步更新；HAL 的竖屏 0 度、横屏 90 度约定保持不变。未修改 ISP、FB 像素映射或 camera 缩放策略。
+- 本次仅纠正方向识别和尺寸选择，不能据此宣称已解决拉伸或景物朝右；像素方向和完整输入缩放为竖向尺寸的问题仍需继续处理。板端应先核对横放日志 304×170、竖放日志 170×304。
+- 未编译、未执行测试、未上板复测；仅做静态检查。原始驱动值来自用户实测，不表示修改后的效果已经验证。
+
+
+## 22. 拍摄方向、自适应与录像预热：已确认方向（2026-12-15）
+
+### 22.1 用户模式与首版范围
+
+- 用户模式规划为“锁定横拍、锁定竖拍、自适应”。首版只实现自适应；另外两种模式保留为后续需求，不宣称已提供接口或实现。用户偏好及业务方向决策属于 app/camera，HAL/adaptor 提供平台能力，不替用户选择模式。
+- 自适应以屏幕实际方向确定目标拍摄方向，并选择匹配方向的 sensor setting。屏幕竖放时用户显式指定横向录像尺寸，必须报告错误，不自动改为锁定横拍，也不为满足该非法请求将 sensor 切为横向；横放时指定竖向录像尺寸同样按方向冲突拒绝。失败不得覆盖已经准备好的有效录像配置。
+- camera 需要分别记录用户模式、当前实际 sensor setting 及其输出比例、屏幕最新状态和已准备录像配置。比例依据 setting 的实际输出宽高，不使用 ROI 宽高冒充输出尺寸。尚未协商完成的目标方向与当前实际模式不能混淆。
+- 不允许用非等比例缩放将当前 sensor 图像直接塞入方向或比例不匹配的录像尺寸。录像尺寸在 prepareRecording 阶段完成校验和确定；宽高方向一致只是必要条件，还需核对实际图像比例、能力及对齐要求。精确比例容差、可选录像尺寸表达方式等接口细节尚待确认，不能未经讨论默认引入裁切或静默改写用户尺寸。
+
+### 22.2 公共源保护与录像运行阶段
+
+- 长期需要同时提供两类预览策略：保持 sensor setting、按实际图像比例显示并留黑边；以及按拍摄方向切换 sensor setting。不能仅靠交换 SCL 输出宽高实现像素旋转，也不能因此造成拉伸。最终用户设置如何表达这些策略，仍需结合三种拍摄模式细化。
+- 录像 startRecording 成功后锁定本次 sensor setting，直到 stopRecording 完成；运行期间屏幕变化或用户修改模式只保存最新要求，不改变录像公共源。其他 feature 也可能阻止公共源变化，不能只硬编码“录像是否运行”，也不能用节点引用次数代替配置及运行限制判断。
+- stopRecording 完成即可解除录像的运行限制，不要求等待 releaseRecording。若其他 feature 仍限制切换，仍不得改变公共源。录像停止与之后的方向调整/重新预热是不同结果，不能将后续预热失败描述为录像仍在运行。
+
+### 22.3 录像预热与 setting 切换
+
+- prepareRecording 决定录像所支持的比例、配置和准备资源，不锁住 sensor setting。startRecording 负责使能已准备的模块/端口，不在 start 临时选择方向、切换 setting 或修改尺寸。
+- 已 prepare 但未运行的录像资源对旧 setting 存在配置依赖。当合法的方向调整需要更换 setting 时，由 camera 协调：释放旧录像预热资源，再切换公共源及相关链路，最后按新 setting 重新校验并 prepareRecording，恢复此前的预热状态。不能假定旧 VENC 配置可直接复用，也不能让 BSP sensor 自行释放录像资源。
+- 录像运行时延后这些动作；stopRecording 完成后，依据最新用户模式和当前屏幕状态重新计算目标，而不是无条件恢复录像前模式。只在实际选中的 setting 变化时重建相关资源；连续请求的协调及具体调度接口后续设计。
+- 释放失败不能继续切换；切换或重新预热失败须反馈并保留恢复/清理所需状态。跨 feature 的申请保护、失败回退、旧配置恢复、运行限制的具体实现仍需分步敲定，不能将此节当作已实现的事务保证。
+- 本节记录已确认需求和实现边界。本轮只更新规则文档，不修改 app/HAL/adaptor/BSP 代码；现有 recording prepare 仍申请公共 Sensor/ISP/SCL，方向选择和预热职责尚未按本节重构。后续需分步实施并由用户 Docker 编译、上板验证。
+
+
+### 22.4 编码候选规格查询（2026-12-15）
+
+- 用户确认：自适应切换后默认采用对应比例下、满足链路要求的最大尺寸；用户可在支持列表内明确选择，方向冲突或列表外请求应报错。本轮只实现候选查询，camera 的筛选、默认最大项选择及预热切换尚未接入。
+- hal_venc 新增 venc_profile 与 get_supported_profiles，包含编码格式、宽高、有理数帧率及 recommended_bitrate_bps（bit/s）。默认返回 UNSUPPORTED，保持原 adaptor 兼容；成功替换列表，失败保持输出。候选不是当前整条链路的可用性保证，仍需 camera 检查 Sensor 实际比例、SCL、平台资源和当前配置；set_config 不因新增列表变成仅允许表内配置的接口，用户列表限制后续由 camera 落实。
+- bsp/308g/venc_profiles.h/.cpp 本地维护候选，adaptor 转换为 HAL 数据。配置数值参考另一应用 ICameraPipe.h 的 ENCODE_INFO_DEFAULT 及两张 UVC 码率表，不包含或链接该应用；H264 缺失尺寸参考默认表，H265 沿用同尺寸 H264 建议码率，MJPEG 未提供参考码率的尺寸不声明。
+- 旧表 N*1024 经 sv_venc 再乘 1024，候选以 N*1024*1024 bit/s 保存；例如 80 档为 83886080 bit/s，不是 80000000 bit/s。HAL 字段和 BSP venc_settings 均明确码率单位，原 SDK 设置的精确 bit/s 路径保持不变。
+- 首版仅列 30fps；当前 VENC/SCL adaptor 高度上限为 2160，因此暂不声明 1728×3072、1512×2688、2880×2880 或 120fps 等参考规格。竖向先列 1080×1920、720×1280；高竖向规格后续适配确认后开放，不通过调换宽高绕过当前限制。
+- 表为本平台计划候选，不代表每组已上板验证；未编译、未执行测试、未上板。本轮仅静态核对表项与当前配置限制、单位换算及 git diff --check。未修改 app、Sensor 切换、录像 prepare/start 或显示策略。
+
+
+### 22.5 app 录像规格选择基础（2026-12-15）
+
+- 新增 recording_request 表达用户意图：尺寸默认 automatic_maximum，或显式宽高；码率默认 recommended，或显式非零 bit/s。保留 recording_config 作为具体执行参数，旧 prepareRecording(recording_config) 不改变行为，不悄悄忽略自动选择标志。resolved_recording_config 同时保存请求与解析结果，供后续 camera 集成；本轮 camera 尚未持有或使用这份结果。
+- 新增 app/camera/recording_selection.h/.cpp，具名校验、筛选及选择函数只执行计算，不创建节点、不查询屏幕、不切换 Sensor，不修改现有资源。输入为用户请求、目标方向、当前或待采用 Sensor 实际输出规格、SCL 能力及编码候选；上下游实际硬件配置仍须 prepare 时校验。
+- 首版无裁切、无上采样，严格按交叉相乘判断候选与 Sensor 输出比例相等，不使用浮点容差或 ROI；帧率按有理数比较，候选帧率须等于请求，Sensor 须覆盖请求。筛选编码格式、方向、宽高范围和 SCL 对齐。方形候选不作为横/竖自适应候选。严格比例可能排除近似比例规格，后续如需容差必须另行确认。
+- filter_recording_profiles 返回当前条件下的候选列表，供后续业务呈现；自动最大模式按像素数选最大项，平局保留首项。显式尺寸须命中筛选后列表，方向冲突返回 INVALID_ARGUMENT，列表外/比例或能力不符返回 UNSUPPORTED，不交换宽高。推荐码率取表项 bit/s，显式码率保留原值并由后续编码器校验。失败不修改调用方的列表或解析结果。
+- 新增 tests/recording_selection_test.cpp 并登记 CMake 独立目标，覆盖自动最大、显式尺寸及码率、有理数帧率、方向冲突、列表外、SCL 限制、Sensor 比例/帧率、格式过滤、参数非法及失败保持输出。按全局规则未编译、未执行测试；仅静态检查与 git diff --check。
+- 本轮不修改 camera.h/.cpp、main 或任何平台链路。现有 main 仍传入具体 recording_config，仍使用旧 prepare 流程，不能声称已经自动选择最大尺寸或按屏幕切换 Sensor。下一步再接 camera 请求、查询和准备流程，以及共享资源/录像预热协调。
+
+
+### 22.6 camera 请求入口与最终配置登记（2026-12-15）
+
+- camera 新增 prepareRecording(recording_request) 重载，保留 recording_config 的旧具体参数入口和 main 调用。新入口在同一 prepare_feature 回调中先申请现有公共源及录像 SCL，取得 Sensor 实际模式和 SCL 能力，查询 VENC 候选，调用选择函数，再配置 SCL/VENC 和下游；筛选失败走原 pipeline 撤回流程。startRecording 不参与规格选择。
+- resolveRecordingRequest 为具名步骤，经现有显示节点查询实际方向；无预览时创建未初始化显示对象用于平台允许的早期查询，不启动预览。显示类型不支持或方向查询返回 UNSUPPORTED 时，按实际 Sensor 方向筛选；查询暂时失败则返回错误，不能伪装为默认方向。308G 支持初始化前查询，其他实现若需初始化则会返回错误，后续可独立扩展该场景。
+- 此阶段不切换 Sensor：已有源复用其当前模式，无源时仍采用首版 3840×2160@30 的初始化目标（具名 kInitialRecordingSensorMode）。若屏幕与实际源不匹配则筛选失败，不拉伸、不私自切换。录像无需依赖预览存在；独立录像仍可申请源，但首版竖屏新请求在模式切换实现前可能明确失败，不能宣称自适应已完整实现。
+- 候选查询使用临时、未初始化的 VENC 对象，不申请编码硬件；之后由原创建流程生成并配置实际节点。这样仍由 pipeline 管理实际资源、不缓存第二个编码实例；会产生一次额外轻量对象创建，不承诺所有平台对象创建完全无成本。
+- m_recording_request 保存成功准备的用户意图，m_recording_config 保存执行配置。只有整个准备成功才发布请求；失败恢复此前配置，pipeline 未完成清理记录仍保留。getRecordingSelection 返回成功准备的新入口对应请求与配置副本，未准备或仅用旧入口时返回 INVALID_STATE，失败不改输出。release 成功后清除请求记录，停止录像仍保留预热配置。
+- 新入口重复同一请求幂等，自动尺寸/推荐码率中未使用的字段不参与等价判断；不同请求不覆盖已准备或运行中的录像，须先释放再准备。用户方向或显式尺寸冲突仍由选择函数返回错误。旧具体配置入口暂未接入支持列表过滤，不能将新规则描述为所有入口均已迁移；main 后续待公共源切换/预热协调完成后再迁移。
+- camera_lifecycle_test 的编码替身提供候选，并新增无预览自动最大、建议码率、同请求幂等、拒绝覆盖、释放后显式尺寸、方向冲突、后续文件资源失败不发布结果、回退后重试、屏幕与源不匹配拒绝等用例。CMake camera_lifecycle_test 增加 recording_selection.cpp；SDK 构建由现有 app 递归收集源文件。
+- 本轮仅静态检查和 git diff --check，未编译、未执行测试、未上板。下一步仍需公共 Sensor 模式切换、依赖 feature 保护、录像预热释放/重建及失败恢复；当前代码不能解决竖屏拉伸或自动切到竖向 Sensor setting。
+
+
+### 22.7 Sensor 初始化后换档契约（2026-12-15）
+
+- 用户确认 set_mode 不应在 HAL 长期限定为 init 前调用。本轮修订 hal_sensor.h：init 前选择待用模式，init 后已停止时允许请求重配置，运行中首版拒绝。HAL Sensor 对象可保留，内部 BSP 是否重建由 adaptor 决定；不因底层暂时只能重建就要求 App 销毁 HAL 对象。
+- 调用方先协调所有受影响 feature 的运行与配置需求、旧连接及下游准备；不能只见 Sensor 已停止就更改公共源。平台暂不支持初始化后换档可返回 UNSUPPORTED；仍有旧连接或清理未完成可返回 INVALID_STATE，不能在 set_mode 内静默修改其他 HAL 节点或拆除其连接。
+- 设置成功须保持已停止、不向业务下游送帧，get_mode 和本节点 media_info 反映新规格；不代表 ISP/SCL/VENC 自动适配。失败须保留或恢复旧模式；恢复失败须报错并使模式/媒体查询和 start 拒绝使用未确认硬件状态，直到显式恢复或完成 deinit/init。不能仅恢复缓存来伪装硬件恢复。
+- 308G 调查结果：公共 sv_vif::set_resolution 已存在，内部 destroy_vif→devgroup set_resolution→init_vif，并刷新输出口规格，但 init_vif 返回值未检查。sv_sensor::set_resolution 会 Disable→SetRes→Enable，并刷新帧率；组级换档会刷新 VIF 输入属性。这不是安全的单纯缓存更新，也没有提供完整失败回退。不得直接移除 sigma_308_sensor 的 m_bsp 拒绝条件就宣称完成初始化后换档。
+- 旧第 11、14 节关于只允许 init 前的描述保留为当时及当前 adaptor 的实现范围，由本节替代其作为 HAL 长期接口约束的含义。本轮未修改 sigma_308_sensor，当前仍会拒绝已初始化 set_mode；其后续实现须独立完成同步、状态检查、底层重配与校验、失败恢复及无法确认时的拒绝策略。不能将新头文件契约描述为 308G 已实现能力。
+- 本轮仅修改 hal/hal_sensor.h 和本规则，未修改原 sv_element 或其他节点，未编译、未执行测试、未上板；仅静态检查与 git diff --check。下一步先实现 308G 已停止且无旧连接时的重配置，随后再接 camera 的公共源协调。
+
+
+### 22.8 308G 已初始化 Sensor 的停止状态换档（2026-12-15）
+
+- sigma_308_sensor::set_mode 增加已初始化路径：要求 HAL 源已停止、无逻辑下游、无实际输出连接、输出端口未使能，且本 adaptor 独占其 VIF shared_ptr。状态不满足返回 INVALID_STATE，不擅自断开旧链路。此处 shared_ptr 持有数只保护内部 BSP 对象重建，不是替代 pipeline 的业务引用/运行计数，跨 feature 配置许可仍由 camera 后续协调。
+- HAL 对象保留，reconfigure_mode 保存旧模式编号/帧率，释放旧 VIF 后调用具名 init_inner 创建目标 VIF。复用原 get_instance 的有返回值初始化，不直接采用缺少 init_vif 返回检查的 sv_vif::set_resolution；原 sv_element 不修改。新对象的输出未绑定/未使能，HAL m_running 保持 false；底层 Sensor 本身可能为准备而启动，但不能因此向业务下游送帧。
+- BSP sensor_mode_matches 用 MI_SNR_GetCurRes/GetFps 核对返回值、实际模式编号、输出尺寸和帧率。init_inner 在原 VIF 元数据检查外增加实际 SDK 核对及输出空闲检查；同模式重复设置只核对、不重建。VIF 端口描述继续沿用原框架 ROI 语义，不在本次改写为 Sensor stOutputSize；两者在初始化中分别核对。
+- 目标初始化失败或抛异常时，用旧编号/帧率重新创建旧源；返回原始设置错误，日志记录恢复结果。新旧均失败则 m_mode_uncertain 保持 true，get_mode、media_info、start、connect 及再次 set_mode/init 拒绝继续使用；只能显式 deinit 收尾后重新 init。即使重复设置原模式时硬件查询失败，也置为不可确认状态，不假装仍可安全启动。
+- init/deinit、设置与查询复用实例 m_state_mutex；内部 init_inner/reconfigure_mode 不重复上锁。query_supported_modes 仍可用于查询能力，不代表硬件已经恢复。deinit 不修改已选配置，后续 init 用旧模式再次创建；没有自动重启、不触碰 ISP/SCL/VENC 或其他 feature。
+- 该方案不会承诺所有硬件清理错误可观测：原 VIF/组/Sensor 析构仍有 SDK 失败未透传，端口状态缓存不等于硬件测量，也没有覆盖绕过本 adaptor 直接使用原 SDK 单例的代码。VIF 独占检查不能证明整个 SDK 硬件没有外部使用者，仍禁止与其他应用同时占用同一硬件。恢复成功的判断基于原初始化返回、端口状态和实际 Sensor 查询，不是实测出帧。
+- 本轮未修改 camera，公共源切换调度和录像预热重建仍未接入。未编译、未执行 SDK/板端测试，仅静态检查与 git diff --check；必须由用户验证：未初始化设置、初始化未连接换档、停止并拆链后换档、仍连接/运行拒绝、同模式不重建、目标失败旧模式恢复、恢复失败拒绝查询启动、显式 deinit/init 重试和反复横竖切换。不能将软件路径已写入描述为上板换档已通过。
+
+- 静态审查补充：原 sv_vif 工厂在 group 已登记静态强引用后分配 VIF，极端分配异常可能留下尚无 client 的 group；原框架未提供本 adaptor 可调用的完整清理入口。此时显式 deinit/init 也可能失败，需进程重启或平台级恢复，不能保证所有恢复失败都能原地重试成功。本轮不修改原框架。
+
+
+## 23. 保留申请关系的 pipeline 重配置基础（2026-12-15）
+
+### 23.1 接口与范围
+
+- 用户确认：camera 表达业务重配置，pipeline 保护申请和控制顺序，adaptor 执行平台配置。不得用临时 feature 保住 Sensor，也不通过整个 feature release/prepare 来替代重配置。本轮实现 pipeline 基础，camera 和具体平台尚未接入。
+- 新增 reconfiguration_plan，包含参与 feature 名单、按序执行的 apply/rollback 变更步骤，以及成功后更新的具名释放恢复操作。reconfigure_features 固定 HAL 对象、节点集合、端口及逻辑拓扑，不增删节点/连接，不扣减节点或连接申请。
+- 配置回调只重配参与节点及其内部 BSP；若需 deinit/init 必须保留 HAL 对象，不能自行修改 pipeline 申请、拓扑或其他节点。业务许可由 camera 检查，例如正在录像不得参加 Sensor 换档；pipeline 无法从 feature 字符串判断它是录像，也不假装已经实现通用业务协商。
+
+### 23.2 具名配置与预检查
+
+- resource_request::configure 新增 key 参数，同一 feature 内非空 key 唯一；原匿名入口保留兼容。所有参与功能的配置恢复操作必须具名，且计划 cleanups 对每个操作恰好提供一次 restore_on_release，未变化的也须明确提供。遗漏、重复、空函数、匿名配置、未知 feature 或不健康准备状态在停流前拒绝。
+- 配置 apply/rollback 是本次变更和失败恢复，restore_on_release 是将来功能释放时执行的恢复操作，两者含义不同。所有重配与恢复运行成功后才用 noexcept swap 提交释放操作更新；失败继续使用旧记录。原回调捕获对象在状态锁外析构，避免析构查询 pipeline 死锁。
+- 对参与功能的全部节点检查申请归属；共享节点还有未声明的 feature 时返回 RESOURCE_BUSY。涉及的边两端及所有申请者必须都在范围内，不用引用次数猜配置兼容性，也不会默默停止未声明的功能。首版按完整 feature 子图处理，不能只申报一个公共节点却漏掉受影响分支。
+
+### 23.3 暂停、绑定与运行恢复
+
+- 新增 hal_pipeline_reconfiguration.cpp 独立组织流程，沿用 control_lock/external_call。回调可同步查询 pipeline，控制重入/竞争返回 WOULD_BLOCK。回调执行时不持状态锁，但保留控制权；回调不能保存 request、异步修改 pipeline 或绕过范围直接操作其他节点。
+- 保存参与功能原运行状态和每个节点的运行申请，整个子图统一按上游到下游停止，共享节点只停一次；不能逐 feature 停止而让共享源继续推给已停消费者。节点/边的准备引用不变，运行申请随实际停止逐项撤回，失败保留未完成部分。
+- 逻辑 edge 增加 binding_active，临时解除 adaptor 连接但保留 m_edges 和申请集合。按下游到上游拆绑定，配置成功后按上游到下游重建连接，再按下游到上游恢复原运行节点及申请。仅准备未运行的功能不自动启动。
+- start 部分失败或抛异常先登记待停止状态。connect 的返回错误与抛异常按第 23.10 节区分，普通错误不保留本次连接，异常保留待清理状态；disconnect 返回错误仍保留记录，不将 INVALID_STATE 等同于“无需清理”。现有具体平台能否满足每条失败路径仍需逐一适配验证，不能将通用基础实现等同于 308G 全部失败路径可恢复。
+
+### 23.4 回退、重试与生命周期
+
+- apply 前记录回退范围，失败步骤本身也执行 rollback；按相反顺序回退，成功撤回的步骤不重复执行。恢复先停止残留运行，再清除绑定、恢复旧配置、重建旧绑定、恢复旧运行。reconfigure_features 返回原始错误；reconfiguration_status=OK 表示已恢复，非零表示仍有待恢复记录，执行中可查询到 WOULD_BLOCK。
+- retry_reconfiguration 继续尝试恢复旧配置及旧运行，不是重新申请目标配置。恢复未完成时拒绝普通 prepare/start/stop/release 和再次重配，保护原申请记录；查询仍可使用。计划回调被保留到恢复完成，捕获对象必须保持存活，不能捕获函数返回后已失效的局部引用。
+- 恢复成功后撤销重配记录，原节点仍登记且申请不变。析构先尽力重试恢复，再沿用原尽力清理流程；析构不保证解决永久 SDK 故障，应显式处理重配错误和恢复结果。恢复永久失败时不承诺能够在不修复底层问题的情况下释放全部资源。
+
+### 23.5 验证与待接入项
+
+- 新增 tests/pipeline_reconfiguration_test.cpp，使用真实 pipeline 和可控软件节点，覆盖执行顺序、引用和对象保留、具名释放更新、部分 apply 异常及回退失败重试、共享申请者遗漏拒绝、两个共享功能运行恢复、停止/拆绑失败重试、重绑/启动部分失败、多步骤逆序回退、未启动状态保持、重复配置 key、遗漏释放更新及三节点链中途重绑失败。测试尚未编译或执行。
+- CMake 新增独立测试目标，所有显式引用 hal_pipeline.cpp 的测试补入新重配源文件；生产及 SDK 原递归源码收集保持不变。本轮仅代码静态审查、源文件登记检查和 git diff --check，未编译、未运行测试、未上板。
+- camera 仍使用原释放/准备式预览尺寸调整，匿名配置尚未迁移；308G 的实际 Sensor/ISP/SCL/VENC 重配回调也未接入。下一步先迁移 camera 的配置恢复 key，再组织业务重配计划及录像预热策略；不能宣称自适应模式切换或竖屏拉伸问题已解决。
+
+
+### 23.6 camera 的 SCL 配置恢复登记具名化（2026-12-15）
+
+- configureSclOutputPort 改用具名 resource_request::configure，预览、录像共用 makeSclOutputConfigKey，按统一节点名称和逻辑输出口生成 key（例如 scl_0.output_1、scl_1.output_0）。key 属于所属 feature 的配置记录，不增加节点、边或业务功能，不使用物理设备编号。
+- key 生成集中在 camera 的静态具名函数，后续构建重配计划时复用，不在调用点复制字符串或散落实例/端口号。当前 apply、restore、旧配置快照、能力校验、失败回退及 release 顺序保持不变。
+- 本轮只修改 app/camera/camera.h/.cpp 和本规则，不接入重配执行，不改变现有 Sensor/预览/录像行为。第 23.5 节“匿名配置尚未迁移”是此前状态，本步已迁移 camera 当前唯一 configure 调用点；后续新增可重配配置同样必须具名。
+- 仅静态检查与 git diff --check，未编译、未执行测试、未上板；既有 camera 生命周期测试仍用于后续验证配置恢复行为，下一步实现 camera 业务重配计划。
+
+
+### 23.7 输入规格就绪后的节点配置阶段（2026-12-15）
+
+- 用户确认：不能统一在所有连接断开时配置 SCL，因为它需要上游输入规格。重配计划新增 input_ready_configuration（node_name、apply、restore）及 input_ready 列表；不在 HAL pipeline 写 SCL 特例，不引入平台类型。
+- global changes 仍在全部绑定解除后执行，适合 Sensor 模式或与输入无关的内部资源重建。input_ready 按参与节点的拓扑顺序执行：当前节点所有输入连接已经通过 adaptor 登记或绑定，下游输出尚未连接，所有节点仍停止；配置成功后才恢复当前节点输出连接。这里“连接就绪”沿用 prepare/connect 语义，不代表硬件已经开始出流。
+- 每节点最多一个 input_ready 操作，可在回调中组合本节点的多个具名步骤。验证要求节点存在、属于参与子图、apply/restore 均非空且节点不重复，停流前拒绝非法计划。允许 changes 为空且只使用 input_ready，原有 global-only 计划保持兼容。
+- 失败恢复顺序调整为：停止残留运行、拆除已有绑定、逆序撤回 global changes，然后按旧拓扑重建输入，在每个节点输入就绪后执行 restore，再连接该节点下游，最后恢复原运行。input_ready 的 restore 是可重复执行的旧配置设置，不是资源引用扣减或仅撤销已执行 apply 的函数；即使目标 apply 尚未到达该节点，也会在恢复旧链路时调用 restore。
+- 恢复失败后的 retry 会重新拆除已恢复的部分连接，所以可能再次调用已成功的 input_ready restore；调用方必须保存旧配置并保证可重复设置。失败状态、普通控制阻断、节点/连接申请保留、原运行状态恢复、具名 release 更新仅成功后提交等规则不变。
+- tests/pipeline_reconfiguration_test.cpp 新增输入已连接且输出未连接时配置、配置失败及旧配置恢复失败后重试、仅节点配置计划、未知/重复节点停流前拒绝、全局失败使节点 apply 未执行仍恢复旧配置等用例。测试尚未编译或运行。
+- 本轮修改 hal/hal_pipeline.h、hal/hal_pipeline_reconfiguration.cpp、tests/pipeline_reconfiguration_test.cpp 及本规则；仅静态检查和 git diff --check，未编译、未执行测试、未上板。camera/308G 尚未接入此新阶段，不宣称已经解决自适应 Sensor 切换或竖屏拉伸。
+
+
+### 23.8 camera 预览尺寸调整接入保留节点的重配计划（2026-12-15）
+
+- 本轮先迁移既有预览尺寸调整，不一次接完整公共源换档。reconfigurePreview 改为构建仅 preview 参与的 pipeline 计划：SCL input_ready 设置新输出，restore 重设操作前实际尺寸；不再调用 releasePreview/preparePreview，不替换 Sensor/ISP/SCL/FB 的 HAL 对象，不更改节点或连接准备申请。
+- m_preview_release_config 在初次 configureSclOutputPort 成功时保存 prepare 前的恢复基线；重配成功后具名 cleanup 仍使用这份基线，而不是把当前运行尺寸错误地当作未来 release 基线。成功 release 清除此记录。SCL 全输入/裁切等配置仍沿用原配置接口；本轮没有实现 Sensor 模式切换或修复预览比例计算策略。
+- 本小步的计划会暂停整条 preview；当录像处于已准备、运行或失败待清理状态时返回 WOULD_BLOCK，保留当前状态和最新方向观测，不暂停共享源、不修改录像配置，也不永久阻断后续轮询。这是协调录像预热前的临时边界，不能解释为已实现 stopRecording 后自动换档；录像已停止但仍预热时也暂缓，下一步完整计划应纳入可重配的预热功能。
+- 成功后只提交 m_preview_output，原运行状态由 pipeline 恢复；配置或启动失败时 pipeline 尝试恢复旧状态，camera 保留 prepared 及旧配置、记录错误并暂停自动重配。新增 retryPreviewReconfiguration，显式重试恢复旧配置及原运行，不是直接再次应用新目标；成功后按预览 SCL 运行申请同步 m_preview_running，并允许下一次轮询。
+- stop、stopPreview、releasePreview 在存在待恢复计划时先尝试恢复，失败保留状态并返回；startPreview 拒绝待恢复状态且不清除 prepared。camera.deinit 经 stop 进入同一恢复流程。注意：当前 pipeline 恢复会重建并恢复原运行，随后 stop 才停流；永久底层故障时显式停止也可能返回错误，不保证强制无损清理。
+- camera_lifecycle_test 调整原重建测试，检查未启动预览重配后不启动、对象不替换且无 init/deinit、运行状态恢复、SCL 部分配置失败恢复旧尺寸、停止/目标启动/旧启动失败的显式恢复与退出清理，以及录像运行/预热期间重配暂缓、录像释放后恢复调整。测试尚未编译执行。
+- 修改 app/camera/camera.h/.cpp、tests/camera_lifecycle_test.cpp 和本规则。仅静态审查、git diff --check；未编译、未运行测试、未上板。之前第 21.14 节的 release/prepare 式尺寸调整已被本节替代；下一步仍需 Sensor 换档、实际输入比例计算、ISP/SCL/VENC 重配及录像预热协调，不宣称竖屏拉伸已解决。
+
+
+### 23.9 仅预览场景的自适应 Sensor 换档计划（2026-12-15）
+
+- 本轮扩展已有 camera 重配计划，不另建临时 feature。selectPreviewSensorMode 查询 Sensor 实际输出模式，按屏幕方向选择严格 16:9 或 9:16、30fps 的最大像素项；不使用 ROI 或简单交换模式宽高，找不到匹配项返回 UNSUPPORTED，保持原配置。当前仅实现自适应策略，锁定横拍/竖拍仍未开放。
+- pollDisplayRotation 在计算预览目标前取得目标模式；只有模式（含有理数帧率）和输出尺寸均不变时才跳过重配，避免两个不同模式恰好得到同尺寸时漏掉换档。配置预检查及方向二次核对仍在停流前执行。
+- 模式变化时计划 changes 调用具名 configurePreviewSource：在全部输入输出连接解除、节点已停止后，ISP deinit→Sensor set_mode→ISP init。Sensor HAL 对象、ISP HAL 对象及资源申请仍保留；Sensor adaptor 决定内部 VIF 重建，ISP 原 IQ/校准及 channel/device 由原 deinit/init 更新，避免使用旧模式的内部状态。失败由同一步 rollback 按旧模式重建；若原库或 adaptor 无法恢复则保留 pipeline 恢复失败记录，不能假报继续出流。
+- buildPreviewOutputConfig 不再按固定 170:304 比例，而根据目标 Sensor 实际输出比例内接显示区域、满足 NV12/SCL 对齐。当前屏幕 170×320/320×170 下，严格 9:16/16:9 得到约 170×302/302×170；2像素对齐会产生小于对齐步长的舍入，不将整个横图压成竖向比例。初始 prepare 的旧默认尺寸尚未迁移，首次支持查询的轮询才应用新策略。
+- input_ready 的 applyPreviewOutput 在设置 SCL 输出前读取重连后的真实输入媒体信息，核对其比例与选中 Sensor 输出比例一致；不一致（例如某 setting 的 ROI 与 OutSize 比例不同）拒绝并恢复旧链路，不按错误规格继续缩放。rollback 同样在旧输入就绪后恢复旧 SCL 配置，不要求在无输入时调用尺寸接口。
+- 录像处于准备/运行/失败待清理状态时仍保持实际 Sensor 模式，本轮不纳入录像 feature 重配；预览输出若需变化则返回 WOULD_BLOCK，原录像和公共源不动。已停止但仍预热的录像也暂缓，后续必须继续实现预热重配置，不能将本小步当作满足 stopRecording 后自动换档的最终行为。当前 main 仍默认同时准备录像，因此仅预览换档须使用仅预览调用场景验证。
+- camera_lifecycle_test 补充竖向 Sensor 模式和 SCL 随源模式返回的输入媒体信息，尺寸期望改为 302；检查竖向选最大模式、下游配置失败恢复旧 Sensor 模式、稳定方向不重复 ISP 初始化，以及既有对象/运行/失败恢复用例。测试尚未编译或运行，软件替身不能验证真实 IQ 线程、VIF/ISP 资源回收或 MI 绑定。
+- 修改 app/camera/camera.h/.cpp、tests/camera_lifecycle_test.cpp 及本规则；仅静态审查与 git diff --check，未编译、未执行测试、未上板。下一步仍需录像预热的 VENC/SCL 配置重建和旧配置恢复，以及录像运行限制、stop 后协调和 main 新请求入口迁移。图像坐标朝向沿用已确认的 FB 映射，但竖向 Sensor 成像方向仍须板端核对。
+
+- 本轮换档静态审查补充：恢复旧 SCL 配置不再执行新目标的 Sensor OutSize/ROI 比例限制，避免旧链路从未满足新限制时无法恢复。另发现尚未解决的连接失败契约缺口：pipeline 为失败 connect 保留待清理状态，而 Sensor/ISP 在 prepare_input 失败时已撤掉连接登记，随后 disconnect 会因缺记录拒绝，可能阻断旧模式回退。当前代码尚不可视为完整可恢复的换档实现；应先明确“失败且已清理”与“失败待清理”的表达，再修复并验证，不能吞掉所有 disconnect 错误来规避。
+
+
+### 23.10 重配与普通连接的失败返回契约统一（2026-12-15）
+
+- 普通 connect_inner 原先已将 connect_next 返回非零视为本次连接未保留并移除边；重配流程此前却把普通失败和抛异常都保留为待拆绑定，导致 Sensor/ISP 的 prepare_input 返回失败并撤回登记后，恢复又 disconnect 一个不存在的连接而阻断旧模式回退。
+- 本轮按现有普通连接契约统一：connect_next 正常返回错误时，adaptor 必须不保留本次连接登记及下游绑定；重配标记 binding_active=false，但保留 HAL 逻辑边和申请集合供旧配置重连。不能把此状态误当作业务申请撤销，也不保证平台全部内部使能状态已经恢复；内部残留仍由 adaptor 在其配置/释放路径负责。
+- connect_next 抛异常时完成状态不明，binding_active 保持待清理；恢复仍尝试断开，失败继续保留恢复记录。disconnect 普通错误或异常均不被吞掉，不将错误当作已断开。异常前已自行撤登记而又无法幂等清理的 adaptor 仍可能需要额外恢复适配，本轮不宣称所有异常路径都可成功恢复。
+- hal_base_node.h 和 pipeline 接口注释写明契约。tests/pipeline_reconfiguration_test 的普通连接失败模拟撤销登记，且对不存在连接的 disconnect 返回错误，覆盖 Sensor/ISP 原先卡住的情况；另加部分绑定后抛异常用例，验证与普通错误不同的残留清理路径。已有多边失败、旧配置恢复和重试测试继续保留，均未编译执行。
+- 修改 hal/hal_base_node.h、hal/hal_pipeline.h、hal/hal_pipeline_reconfiguration.cpp、tests/pipeline_reconfiguration_test.cpp 和本规则。第 23.9 节补充所述普通返回错误导致的恢复阻塞已在代码路径上修正，但未编译、未执行测试、未上板；仅静态审查和 git diff --check。camera/平台真实模式切换仍须验证，不宣称硬件恢复已通过。
+
+
+### 23.11 预览与录像预热共同重配（2026-12-15）
+
+- 本轮将已 prepare 且未运行的 recording 纳入 preview 的同一 pipeline 重配计划，不 release feature、不扣减申请、不替换 HAL 对象。selectPreviewSensorMode 只在录像运行或失败待清理时保持当前源，录像仅预热时可根据屏幕选择新模式；reconfigurePreview 的暂停保护同样不再整体拒绝健康的预热。
+- appendRecordingReconfiguration 在停流前按目标 Sensor 模式、实际录像 SCL 能力和既有 VENC 查询的候选解析新录像参数。自动请求选新方向的最大项与建议码率，显式请求不交换宽高；方向冲突或候选不满足时直接返回错误，旧源、预览及预热不变。旧 recording_config 入口按显式尺寸/码率解释，不能为了旋转默默改写用户原参数。
+- 计划声明 preview、recording 两个功能；遗漏其他共享申请者仍由 pipeline 拒绝。连接全部解除后，原 Sensor/ISP 换档步骤及录像 VENC deinit→set_config→init 步骤在同一次受控重配中执行。原 Sensor/ISP/VENC HAL 对象保留，平台内部资源由各自 deinit/init 管理；VENC 不因重新预热而 start，码流文件节点不打开新文件。
+- 录像 SCL 通过 input_ready 阶段配置新尺寸，先检查重连后实际输入与目标 Sensor 及录像比例一致、帧率覆盖，再设置输出。失败逆序恢复旧编码器配置和公共源，旧输入就绪后恢复旧 SCL 配置；不将旧恢复配置再次套用新目标筛选规则。只在整份计划成功后提交 m_recording_config，m_recording_request 始终保留用户选择意图。
+- m_recording_release_config 保存初次准备前 SCL 的恢复基线，成功释放时清除，重配成功提交的 cleanup 仍使用该基线。它与重配前的 SCL 快照、用户录像请求和已执行编码配置分开，不把当前编码尺寸当作未来释放的基线。
+- 录像运行时仍不换档；stopRecording 本身只完成录像停止及收尾，下一次主控制轮询即可处理最新方向并更新预热，无需 releaseRecording。这样停止结果与后续重配结果分开。当前轮询仍要求 preview 已准备，纯录像无预览的自动方向调度尚未覆盖；main 默认具体配置入口也尚未迁移，不宣称所有入口均已自适应。
+- 重配恢复未完成时，start/stopRecording 返回状态错误，不将重配错误写为录像自身失败；releaseRecording 先经显式重配恢复再释放。camera 的统一 stop/deinit 保留先恢复后清理语义，底层故障永久存在时仍可能需要用户重试或平台恢复。
+- camera_lifecycle_test 新增竖向编码候选及可注入的编码配置失败，覆盖自动横竖预热切换、最大规格/码率、HAL对象保留、VENC内部资源重建但不启动、编码配置失败恢复旧Sensor和编码参数、不发布失败配置、显式恢复后重新调整、录像运行中不动公共源及stop后轮询更新。旧显式录像参数的方向冲突用例改为校验停流前拒绝。均未编译执行。
+- 修改 app/camera/camera.h/.cpp、tests/camera_lifecycle_test.cpp 和本规则。仅静态检查和 git diff --check，未编译、未执行测试、未上板。后续仍须迁移 main、新录制准备时先协调屏幕方向、无预览调度及更多错误路径；308G高竖向编码规格仍受既有2160高度限制，首版竖向候选最大1080×1920，不能默认承诺1728×3072录像。
+
+- 本轮审查补充：旧具体参数入口在 Sensor 模式未变时保留已经接受的配置，不强制候选表重新筛选；实际 Sensor 模式变化时仍校验方向和候选。模式及编码参数均未变时不重复 deinit/init VENC，但该节点仍在参与计划范围中，以维持共享申请保护和绑定恢复。
+- 现有 SDK 清理风险：bsp/308g/venc.cpp 的 release_channel 复用原 sv_venc::destroy_chn，原实现忽略 MI_VENC_DestroyChn 返回后清创建标志；销毁失败可能留下旧通道且丢失重试信息。本轮没有修改原库或另写销毁流程，因此公共源/预热切换的硬件恢复仍有此限制，严重故障可能需要进程重启或平台恢复，不能宣称所有销毁失败均可重试成功。
+
+
+### 23.12 首次录像准备前方向协调及 main 请求迁移（2026-12-15）
+
+- main 改用 recording_request 默认自动最大尺寸、建议码率，仍只调用 camera 业务接口，链路与方向判断不进入 main。旧 recording_config 入口保留兼容，本节新行为属于新请求入口。
+- 新入口在任何公共源调整前调用 validate_recording_request 校验请求格式，再由 prepareRecordingSource 查询真实屏幕方向、Sensor 输出模式和 VENC 候选。显式尺寸与屏幕方向冲突返回 INVALID_ARGUMENT，列表外/格式或帧率不匹配返回 UNSUPPORTED，均不先改变预览。实际录像 SCL 能力仍在资源准备回调取得后再次筛选，预检查不冒充整条链路资源预留。
+- select_adaptive_sensor_mode 为共用纯函数：按严格16:9/9:16选择覆盖请求帧率的最大实际输出模式，同尺寸优先较低的可用帧率，拒绝ROI伪输出和简单交换宽高。预览轮询和首次录像准备共用此函数。方向无法查询时以当前源方向（无源时首版横向默认）处理；读取暂时失败不伪装为默认方向。
+- 有已准备预览时，先记录原 Sensor 模式及实际预览输出配置，再通过现有重配计划协调目标公共源与预览，保持原运行状态；之后才申请录像资源。无预览且无公共源时，目标模式直接传给 prepareRecordingResources，在第一次 Sensor init 前选择，支持独立竖屏录像，不为录像创建预览。若已有非预览公共源且需要改变模式，本轮返回 RESOURCE_BUSY，不自行停止其他功能。
+- 首次准备改变预览后，后续录像准备返回错误或抛异常，pipeline 先撤回本次录像申请，camera 恢复旧具体编码配置，再按 snapshot 尝试恢复原预览源及尺寸。成功后删除快照；录像清理或公共源恢复失败时保留快照和日志，新的请求禁止继续。业务准备成功后才发布请求/配置并清快照。
+- 为避免恢复条件被提前销毁，快照待恢复时 releasePreview、startPreview 和自动轮询拒绝操作；调用方先 releaseRecording 清理失败申请并恢复原源，或在 pipeline 待恢复时显式 retryPreviewReconfiguration。deinit 即使录像清理失败也不能删除恢复依赖的预览；原对象和快照保留供之后重试。释放录像完成后再恢复快照，不把录像资源清理成功等同于源恢复成功。
+- resolveRecordingRequest 仍在资源准备内重新读取屏幕/源及实际 SCL 能力，若准备期间方向变化导致不一致则准备失败并走回退；本轮不保证屏幕在整个硬件操作期间不再变化，后续轮询按最新状态协调。startRecording 仍不承担 Sensor 模式和录像规格选择。
+- 新增/调整测试覆盖：格式校验、显式方向冲突和列表外不改变原预览、首次竖屏准备、独立竖屏录像、资源准备失败恢复原模式/尺寸、清理失败时不能先释放预览、deinit失败后再次清理恢复、真实输出比例和有理数帧率的模式选择。测试未编译执行。
+- 修改 app/main.cpp、app/camera/camera.h/.cpp、app/camera/sensor_mode_selection.h、app/camera/recording_selection.h/.cpp、tests/camera_lifecycle_test.cpp、tests/recording_selection_test.cpp 及本规则。仅静态审查及 git diff --check，未编译、未运行测试、未上板。下一步应先由用户 Docker 编译和验证横竖首次启动、预览+录像、stop后重新预热、失败清理及Ctrl+C；录像无预览时运行后的屏幕变化自动轮询调度仍未接入。
+
+
+### 23.13 Sensor 正常换档保留 VIF/Sensor 实例（2026-12-15）
+
+- 用户确认逐步采用参考项目的保留 ISP/IQ 方向。本轮先修改 Sensor 正常换档路径：sigma_308_sensor 保留 HAL 和内部 sv_vif、group、Sensor 实例，复用原 sv_vif::set_resolution/set_fps；不修改原 sv_element。当前 camera 仍会重建 ISP，本步不能宣称偏色或全部停顿已消除。
+- BSP 新增 configure_stopped_vif：要求旧连接已解除、输出未使能；复用 set_resolution 后通过原公开 init 再次检查 VIF 初始化返回值（原换档接口忽略内部 init_vif 返回），设置帧率并核对实际 MI_SNR 模式/输出尺寸/FPS、VIF FPS 缓存、VIF group/device 启用状态。端口媒体信息按当前 ROI 显式刷新及设置 FPS，HAL 模式继续采用 OutputSize；不将两者混淆。
+- 在正常成功路径仍需短暂重建 VIF device 属性，但不析构 VIF/group/Sensor 对象，也不调用 get_instance 重建。HAL m_resolution_index/m_fps 仅检查成功后提交；调用期间实例状态锁、已停止、无逻辑连接/实际连接、无额外 VIF持有者等约束保持不变。没有启动业务输出，也不修改下游节点。
+- 第一轮静态审查发现：原 sv_sensor::set_resolution 先 Disable Sensor，再设置档位；SetRes 失败时实际编号可能仍为旧值，但 Sensor 已关闭。若恢复时只重复 sv_vif::set_resolution(旧编号)，原接口会因编号相同跳过，GetCurRes/GetFps/GetDevStatus 又不能证明 Sensor 已开启，可能误报恢复成功。因此原位尝试失败后不重复该接口恢复，而是释放失败 VIF，再按旧配置 init_inner 重建旧源兜底；恢复失败保留 m_mode_uncertain，拒绝启动/连接/模式和媒体查询。
+- 这是一种“正常原位切换、故障重建恢复”的实现；原库析构 SDK 失败未透传、外部直接占用硬件等边界仍存在。不能将 SDK 返回及元数据核对等同于实测出帧，也不能保证所有失败都能原地恢复，严重故障仍可能需要进程/平台恢复。set_fps 提前返回或缓存不一致时直接判失败，禁止接受实际帧率未确认的结果。
+- 修改 bsp/308g/sensor_modes.h/.cpp、hal_adaptor/sigma/sigma_308_sensor.cpp 和本规则。未修改 main 或用户屏蔽的录像启动代码；未编译、未执行测试、未上板，仅静态审查和 git diff --check。
+- 后续板端验证：横竖30fps反复切换时不再出现正常换档的 Sensor/group 析构和新建日志；模式/端口宽高与FPS正确；同模式设置不重建；运行/连接未解除仍拒绝；换档失败的旧源重建与失败拒绝策略。下一步再移除 camera 的 ISP deinit/init、明确模式相关校准执行时机，并增加FB首帧日志；这些尚未实现。
+
+
+### 23.14 换档保留 ISP 通道与 IQ，只重做输入相关校正（2026-12-15）
+
+- 用户确认沿用参考项目保留 ISP 的方向。configurePreviewSource 去掉 ISP deinit/init，只调用 Sensor set_mode；Sensor/ISP HAL 对象、ISP内部通道与已加载IQ保持，输入/输出媒体登记在原重连流程更新。不修改原 sv_element，不包含或链接另一应用的代码。第23.9/23.11中换档重建ISP的阶段实现由本节替代。
+- sigma_308_endpoint 增加平台私有 complete_input_binding，默认成功；Sensor start 在实际 sv_vif::connect_next 完成、原输入端口已登记之后调用。调用前确保原VIF恢复出流，包括失败后保留同一绑定的重试；不在 prepare_input 阶段同步等待参数，也不在 ISP start 中等待上游，以免启动顺序相互等待。
+- sigma_308_isp 在 prepare_input 时记录已加载IQ的输入需要重校正；实际绑定完成后调用已有 recalibrate_shading，同步更新模式相关Shading/ALSC，然后按当前输入帧率更新曝光时间范围。原校正接口与IQ加载共用锁，不重新LoadBin、不调用initISP，不重置其他已接受效果设置。首次IQ未加载时仍沿用原异步加载和完整校准流程。
+- 只有校正及曝光范围设置成功才清待校正标志；失败反馈Sensor启动错误，停止源并保留实际绑定，交由pipeline既有回退流程清理、恢复旧模式再重连重校正。直接重试同一已绑定输入也不跳过失败校正。release_input/deinit清除旧输入校正标志，新输入登记重新判断，不将已有绑定等同于校正完成。
+- 校正时VIF已经使能、可能有图像到达FB；本轮未增加屏蔽早期帧、固定丢帧或AE/AWB稳定等待，不能保证完全没有换档初期的画质变化。首次加载仍有异步过渡，原IQ加载完成标志及校正SDK错误检查也沿用公共库的边界。实际重新启用输出失败未由原graph完整透传的限制仍存在。
+- camera_lifecycle_test增加反复模式切换期间无ISP init/deinit事件断言；此测试只证明camera编排，不模拟实际校准接口及线程。两轮静态审查检查实际绑定时机、校正锁、失败重试及曝光范围；未编译、未运行测试、未上板。下一步板端应检查切换不再出现MI_ISP_CreateChannel/AE初始化及IQ重新加载日志，而出现 retained channel shading recalibration result=0，核对偏色、曝光、失败回退及反复切换。
+- 修改 app/camera/camera.cpp、hal_adaptor/sigma/sigma_308_endpoint.h、sigma_308_isp.h/.cpp、sigma_308_sensor.cpp、tests/camera_lifecycle_test.cpp 和本规则。main及用户屏蔽录像启动的内容未修改；仅静态检查与git diff --check。用户提出的FB断流恢复首帧日志仍待下一小步实现，不将本次改动描述为已经精确测得或消除切换停顿。
+
+
+### 23.15 FB 断流后恢复首帧日志（2026-12-15）
+
+- 用户要求记录切换 setting 断流后的首帧。本轮利用 FB 既有 stop/start 生命周期作为通知，不增加 HAL 调试接口或 App→BSP依赖；因此所有真实 FB stop/start 都会记录，包括重配失败恢复，不能把编号简单当作 Sensor 模式切换次数。首次start不输出恢复首帧，最终stop无后续恢复日志是正常行为。
+- FB stop 原先正在接收时递增 recovery 编号、保存 steady_clock 起点，打印 stage=stopped；下一次start记录首个成功入队的有效图像 stage=first_received，以及首个 display 成功（写显存和FBIOPAN_DISPLAY成功）的 stage=first_submitted。每阶段每次恢复只打印一次，显示失败后继续等待首个成功提交，不将收到帧等同于显示成功。
+- 日志包含 recovery、stage、mono_ms、since_fb_stop_ms 和当前宽高。Sensor stop_inner 在实际停止前另打印 stop_begin mono_ms、mode和fps；同进程同一steady_clock可相减计算源停流开始到FB恢复的总耗时。FB内部elapsed从FB stop算起，比源停流起点晚，不能直接将其当作全部换档时间；单调时钟不受系统校时影响。
+- 所有FB trace字段由队列mutex保护，stop清本次首帧标志，不把排空旧队列算成恢复；显示线程取出帧时保存恢复编号，提交后再核对编号和接收状态。start线程创建失败保留恢复编号和起点供重试。生命周期仍要求外部串行控制，不能把这把队列锁描述为任意并发init/deinit安全保证。
+- first_submitted仅表示提交完成，不代表面板已扫描显示完毕，也不保证该帧已满足AE/AWB收敛条件。串口打印本身会带来少量测量开销；本轮不改变队列、图像转换、停流/恢复顺序、IQ或丢帧策略。
+- 修改 bsp/308g/linux_fb.h/.cpp、hal_adaptor/sigma/sigma_308_sensor.cpp 及本规则；两轮只读静态审查、git diff --check，未编译、未执行测试、未上板。后续用户Docker编译并采集横竖切换的stop_begin/stopped/first_received/first_submitted，以实际日志量化恢复耗时。main及用户屏蔽的录像启动未修改。

@@ -69,6 +69,8 @@ if(BUILD_TESTING AND HAL_PLATFORM STREQUAL "test")
         bsp/test/isp.cpp
         hal/hal_base_node.cpp
         hal/hal_pipeline.cpp
+        hal/hal_pipeline_reconfiguration.cpp
+        hal/hal_node_identity.cpp
         hal/hal_pipeline_resources.cpp
         hal_adaptor/test/test_sensor.cpp
         bsp/test/color_sensor.cpp
@@ -106,13 +108,69 @@ if(BUILD_TESTING AND HAL_PLATFORM STREQUAL "test")
 endif()
 
 if(BUILD_TESTING)
+    add_executable(pipeline_reconfiguration_test
+        tests/pipeline_reconfiguration_test.cpp
+        hal/hal_base_node.cpp
+        hal/hal_pipeline.cpp
+        hal/hal_pipeline_reconfiguration.cpp
+        hal/hal_node_identity.cpp
+        hal/hal_pipeline_resources.cpp
+    )
+    target_include_directories(pipeline_reconfiguration_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(pipeline_reconfiguration_test PRIVATE Threads::Threads)
+    add_test(NAME pipeline_reconfiguration COMMAND pipeline_reconfiguration_test)
+    set_tests_properties(pipeline_reconfiguration PROPERTIES TIMEOUT 10)
+
+    add_executable(recording_selection_test
+        tests/recording_selection_test.cpp
+        app/camera/recording_selection.cpp
+    )
+    target_include_directories(recording_selection_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME recording_selection COMMAND recording_selection_test)
+
+    add_executable(screen_orientation_test
+        tests/screen_orientation_test.cpp
+        bsp/308g/screen_orientation.cpp
+    )
+    target_include_directories(screen_orientation_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME screen_orientation COMMAND screen_orientation_test)
+
+    # 不依赖 SDK，只测试同步码流文件的实际文件操作。
+    add_executable(raw_bitstream_file_test
+        tests/raw_bitstream_file_test.cpp
+        bsp/308g/raw_bitstream_file.cpp
+    )
+    target_include_directories(raw_bitstream_file_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(raw_bitstream_file_test PRIVATE Threads::Threads)
+    add_test(NAME raw_bitstream_file COMMAND raw_bitstream_file_test)
+    set_tests_properties(raw_bitstream_file PROPERTIES TIMEOUT 10)
+
+    add_executable(node_factory_test
+        tests/node_factory_test.cpp
+        hal/hal_node_factory.cpp
+        hal/hal_base_node.cpp
+        hal_adaptor/hisi/hisi_factory.cpp
+    )
+    target_include_directories(node_factory_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME node_factory COMMAND node_factory_test)
+
+    add_executable(node_identity_test
+        tests/node_identity_test.cpp
+        hal/hal_node_identity.cpp
+    )
+    target_include_directories(node_identity_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME node_identity COMMAND node_identity_test)
+
     # camera lifecycle uses a software factory and does not access platform SDKs.
     add_executable(camera_lifecycle_test
         tests/camera_lifecycle_test.cpp
         app/camera/camera.cpp
+        app/camera/recording_selection.cpp
         hal/hal_node_factory.cpp
         hal/hal_base_node.cpp
         hal/hal_pipeline.cpp
+        hal/hal_pipeline_reconfiguration.cpp
+        hal/hal_node_identity.cpp
         hal/hal_pipeline_resources.cpp
     )
     target_include_directories(camera_lifecycle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -130,6 +188,8 @@ if(BUILD_TESTING)
         tests/pipeline_lifecycle_test.cpp
         hal/hal_base_node.cpp
         hal/hal_pipeline.cpp
+        hal/hal_pipeline_reconfiguration.cpp
+        hal/hal_node_identity.cpp
         hal/hal_pipeline_resources.cpp
     )
     target_include_directories(pipeline_lifecycle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -140,6 +200,8 @@ if(BUILD_TESTING)
         tests/pipeline_resource_test.cpp
         hal/hal_base_node.cpp
         hal/hal_pipeline.cpp
+        hal/hal_pipeline_reconfiguration.cpp
+        hal/hal_node_identity.cpp
         hal/hal_pipeline_resources.cpp
     )
     target_include_directories(pipeline_resource_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -150,6 +212,8 @@ if(BUILD_TESTING)
         tests/pipeline_concurrency_test.cpp
         hal/hal_base_node.cpp
         hal/hal_pipeline.cpp
+        hal/hal_pipeline_reconfiguration.cpp
+        hal/hal_node_identity.cpp
         hal/hal_pipeline_resources.cpp
     )
     target_include_directories(pipeline_concurrency_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

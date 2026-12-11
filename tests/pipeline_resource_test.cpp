@@ -442,6 +442,54 @@ int main()
         check(configured.release_feature("preview") == 0 && configured.deinit() == 0,
               "configuration test cleanup");
     }
+    {
+        hal::pipeline typed;
+        check(typed.init() == 0, "initialize typed pipeline");
+        std::vector<std::string> events;
+        auto source = std::make_shared<probe>("source", events);
+        auto sink = std::make_shared<probe>("sink", events);
+        int creations = 0;
+        const auto prepare = [&](hal::pipeline::resource_request& request) -> std::int8_t {
+            auto status = request.acquire_node(hal::HW_TYPE_SCL, 0, [&] {
+                ++creations;
+                return hal::node_creation_result{hal::CONTROL_OK, source};
+            });
+            if (status != 0) { return status; }
+            status = request.acquire_node(hal::HW_TYPE_FRAME_SINK, 0, [&] {
+                ++creations;
+                return hal::node_creation_result{hal::CONTROL_OK, sink};
+            });
+            if (status != 0) { return status; }
+            return request.connect(hal::HW_TYPE_SCL, 0, 1, hal::HW_TYPE_FRAME_SINK, 0, 0);
+        };
+        check(typed.prepare_feature("first", prepare) == 0 &&
+              typed.prepare_feature("second", prepare) == 0 && creations == 2,
+              "typed identity reuses nodes across features");
+        check(typed.get_node(hal::HW_TYPE_SCL, 0) == source &&
+              typed.get_node("scl_0") == source &&
+              typed.connection_reference_count("scl_0", 1, "frame_sink_0", 0) == 2,
+              "typed lookup and connection use canonical names");
+        check(typed.release_feature("first") == 0 && source->deinitialized == 0 &&
+              typed.release_feature("second") == 0 && source->deinitialized == 1,
+              "typed identity preserves resource ownership");
+        check(typed.prepare_feature("failed", [&](hal::pipeline::resource_request& request) {
+            auto status = request.acquire_node(hal::HW_TYPE_SCL, 0, [&] {
+                return hal::node_creation_result{hal::CONTROL_OK, source};
+            });
+            if (status != 0) { return status; }
+            return request.acquire_node(hal::HW_TYPE_VENC, 0, [] {
+                return hal::node_creation_result{hal::CONTROL_RESOURCE_BUSY, nullptr};
+            });
+        }) == hal::CONTROL_RESOURCE_BUSY && source->deinitialized == 2 &&
+              !typed.get_node(hal::HW_TYPE_SCL, 0) && typed.feature_cleanup_status("failed") == 0,
+              "factory error survives preparation rollback");
+        check(typed.prepare_feature("invalid", [](hal::pipeline::resource_request& request) {
+            return request.acquire_node(hal::HW_TYPE_UNKNOWN, 0, [] {
+                return hal::node_creation_result{};
+            });
+        }) == hal::CONTROL_INVALID_ARGUMENT, "invalid typed identity fails");
+        check(typed.deinit() == 0, "typed pipeline cleanup");
+    }
     std::cout << "Pipeline resource checks passed.\n";
     return 0;
 }

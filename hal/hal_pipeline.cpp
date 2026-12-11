@@ -19,6 +19,7 @@ std::int8_t pipeline::stop_node(node& value)
 
 pipeline::~pipeline()
 {
+    retry_reconfiguration(); // 恢复失败时仍保持析构的尽力清理语义。
     // 析构时先停止所有功能，再释放资源，尽量避免底层清理时仍有数据回调。
     for (const auto& feature : m_features) {
         if (stop_feature(feature.first) != 0) { break; }
@@ -45,6 +46,7 @@ pipeline::~pipeline()
     m_cleanup_order.clear();
     {
         external_call unlocked(*this);
+        m_reconfiguration.reset();
         retired_features.clear();
         retired_nodes.clear();
         m_backend.reset();
@@ -114,6 +116,7 @@ std::int8_t pipeline::init()
 {
     control_lock lock(*this);
     if (!lock.owns_lock()) { return CONTROL_WOULD_BLOCK; }
+    if (m_reconfiguration) { return CONTROL_INVALID_STATE; }
     if (!m_preparing_feature.empty() || m_releasing_resources || m_controlling_features) {
         return CONTROL_INVALID_STATE;
     }
@@ -222,6 +225,7 @@ std::int8_t pipeline::disconnect_inner(hal_node_port_out* out, hal_node_port_in*
     auto it=std::find_if(m_edges.begin(),m_edges.end(),[&](const edge& e){return e.out==out && e.in==in;});
     if (it==m_edges.end()) { return CONTROL_INVALID_ARGUMENT; }
     std::int8_t status;
+    if (!it->binding_active) { m_edges.erase(it); return CONTROL_OK; }
     { external_call unlocked(*this);
       status=out->owner()->disconnect_next(*in->owner(),out->index(),in->index()); }
     if (!status) { m_edges.erase(it); }

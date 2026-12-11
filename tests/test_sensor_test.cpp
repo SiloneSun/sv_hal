@@ -52,9 +52,19 @@ int main()
           "uninitialized sensor query preserves output");
     auto sink = std::make_shared<hal_adaptor::test_frame_sink>();
     hal_adaptor::test_factory factory;
-    auto isp=std::dynamic_pointer_cast<hal::hal_isp>(factory.create_hal_adaptor(hal::HW_TYPE_ISP));
+    check(factory.query_node_support(hal::HW_TYPE_SCL, hal::kDefaultNodeId) == hal::CONTROL_OK,
+          "test platform supports its existing SCL instance");
+    auto unsupported = factory.create_hal_adaptor(hal::HW_TYPE_SCL, 1);
+    check(unsupported.status == hal::CONTROL_UNSUPPORTED && !unsupported.value,
+          "test platform rejects unsupported instance ids");
+    auto created = factory.create_hal_adaptor(hal::HW_TYPE_SCL, hal::kDefaultNodeId);
+    check(created.status == hal::CONTROL_OK &&
+          std::dynamic_pointer_cast<hal::hal_scl>(created.value) != nullptr,
+          "new factory interface creates typed SCL");
+    created.value.reset();
+    auto isp=std::dynamic_pointer_cast<hal::hal_isp>(factory.create_hal_adaptor(hal::HW_TYPE_ISP, hal::kDefaultNodeId).value);
     check(isp!=nullptr,"factory creates HAL ISP");
-    auto scl=std::dynamic_pointer_cast<hal::hal_scl>(factory.create_hal_adaptor(hal::HW_TYPE_SCL));
+    auto scl=std::dynamic_pointer_cast<hal::hal_scl>(factory.create_hal_adaptor(hal::HW_TYPE_SCL, hal::kDefaultNodeId).value);
     check(scl!=nullptr,"factory creates HAL SCL");
     // 用 BSP 基类查询，不能依赖具体 color_sensor 类型。
     std::shared_ptr<test_bsp::node> bsp_source=source->bsp_node();
