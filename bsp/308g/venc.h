@@ -10,7 +10,7 @@ struct venc_settings {
     unsigned width;
     unsigned height;
     unsigned fps;
-    unsigned bitrate_bps;
+    unsigned bitrate_bps; // bit/s；传入 SDK 码率字段时保持此单位。
     unsigned gop;
 };
 

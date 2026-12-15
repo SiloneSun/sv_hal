@@ -10,7 +10,10 @@ public:
     std::unique_ptr<hal::pipeline_backend> create_pipeline_backend() override;
     sigma_308_factory();
     ~sigma_308_factory() override;
-    std::shared_ptr<hal::node> create_hal_adaptor(hal::HW_TYPE hw_type) override;
+    std::int32_t query_node_support(hal::HW_TYPE type, hal::node_id id) const override;
+
+protected:
+    hal::node_creation_result create_node(hal::HW_TYPE type, hal::node_id id) override;
 };
 
 }

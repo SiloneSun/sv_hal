@@ -3,6 +3,7 @@
 
 #include "hal_base_node.h"
 #include <mutex>
+#include <vector>
 
 namespace hal {
 
@@ -30,9 +31,25 @@ struct venc_config {
     std::uint32_t gop_frames = 0; // H.264/H.265 的 GOP 帧数；MJPEG 不使用此字段。
 };
 
+// 离散编码规格：本表是编码节点提供的候选项，不保证整条相机链路可用。
+struct venc_profile {
+    video_codec codec = video_codec::UNKNOWN;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t fps_num = 0;
+    std::uint32_t fps_den = 0;
+    std::uint32_t recommended_bitrate_bps = 0; // bit/s，非 sv_venc 的 kbps 参数。
+};
+
 class hal_venc : public node {
 public:
     ~hal_venc() override = default;
+    // 创建后即可查询，不申请硬件；成功替换列表，失败保持输出不变。
+    // App 还须按 Sensor 实际比例、SCL 能力和资源占用筛选，不能直接认为
+    // 候选中的最大项就是当前链路可用的最大项。set_config 仍独立校验。
+    virtual std::int32_t get_supported_profiles(std::vector<venc_profile>&) const
+    { return CONTROL_UNSUPPORTED; }
+
     // stop 成功须停止接收新图像，并等待正在向下游交付码流的回调结束；
     // 返回后不得继续向下游送数据。pipeline 随后才停止码流文件节点。
     // stop 保留准备资源；失败须反馈，允许重试清理，不得假报停止成功。

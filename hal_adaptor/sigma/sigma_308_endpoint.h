@@ -24,6 +24,10 @@ public:
     { return false; }
     virtual bool release_input(std::uint32_t, const std::shared_ptr<sv::sv_port_out>&)
     { return false; }
+    // 上游完成实际绑定后调用；此时下游已start，可执行依赖真实输入的校正。
+    // 不建立或撤销连接；失败由上游停止源并交给pipeline恢复，不抛异常。
+    virtual std::int8_t complete_input_binding(std::uint32_t)
+    { return hal::CONTROL_OK; }
     // 失败时不修改 endpoint。
     virtual bool get_input_endpoint(std::uint32_t, bsp_308g::input_endpoint&) const
     {

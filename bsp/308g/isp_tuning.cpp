@@ -1,4 +1,5 @@
 // SX_MP_PORT_BEGIN: from base f10aa15aaa9abd813af4ec7b8026010aca4d7929, author wuguolin <wuguolin@seevision.cn>, local snapshot of sv_stream_demo/camera/isptune/sv_isp_pocket.cpp
+#include "utils/log.h"
 #include "isp_tuning.h"
 
 #include <cstring>
@@ -213,7 +214,7 @@ std::shared_ptr<isp_tuning> isp_tuning::get_instance(std::string strname,
     std::shared_ptr<sv::sv_isp_dev> dev = sv::sv_isp_dev::get_instance(ispid);
     if (dev == nullptr)
     {
-        DBG_PRINT();
+        SV_LOG_TRACE("bsp.iq", "trace");
         return nullptr;
     }
 
@@ -237,9 +238,9 @@ std::shared_ptr<isp_tuning> isp_tuning::get_instance(std::string strname,
 std::int32_t isp_tuning::SetAntibandingMode(AntibandingMode_e mode)
 {
     MI_ISP_AE_FlickerExType_t temp {};
-    PRINT_ERRRET_INT(MI_ISP_AE_GetFlickerEx(get_isp_devid(), get_isp_chnid(), &temp));
+    SV_RETURN_STATUS_IF_ERROR("bsp.iq", MI_ISP_AE_GetFlickerEx(get_isp_devid(), get_isp_chnid(), &temp));
 
-    LOGI("SDK-ISP %s(%u)", __FUNCTION__, mode);
+    SV_LOG_INFO("bsp.iq", "SDK-ISP %s(%u)", __FUNCTION__, mode);
     switch (mode)
     {
         case ANTIBANDING_MODE_AUTO:
@@ -260,20 +261,20 @@ std::int32_t isp_tuning::SetAntibandingMode(AntibandingMode_e mode)
             temp.eFlickerType = E_SS_AE_FLICKER_TYPE_DETECT_60HZ;
             break;
         default:
-            LOGE("SDK-ISP %s(%u) NOT SUPPORT", __FUNCTION__, mode);
+            SV_LOG_ERROR("bsp.iq", "SDK-ISP %s(%u) NOT SUPPORT", __FUNCTION__, mode);
             return -1;
     }
 
-    LOGD("set Anti_Flicker_ex bEnable:%d,eoptype:%d, eFlickerType:%d",
+    SV_LOG_DEBUG("bsp.iq", "set Anti_Flicker_ex bEnable:%d,eoptype:%d, eFlickerType:%d",
          temp.bEnable,
          temp.enOpType,
          temp.eFlickerType);
 
-    PRINT_ERRRET_INT(MI_ISP_AE_SetFlickerEx(get_isp_devid(), get_isp_chnid(), &temp));
+    SV_RETURN_STATUS_IF_ERROR("bsp.iq", MI_ISP_AE_SetFlickerEx(get_isp_devid(), get_isp_chnid(), &temp));
     antibandingMode_ = mode;
     if (exposureMode_ == EXPOSURE_MODE_FOLLOW)
     {
-        PRINT_ERRRET_INT(SetExposureFollowInfoInternal(lastFollowInfoShutter,
+        SV_RETURN_STATUS_IF_ERROR("bsp.iq", SetExposureFollowInfoInternal(lastFollowInfoShutter,
                                                        lastFollowInfoGain,
                                                        lastFollowInfoFnumber));
     }
@@ -287,7 +288,7 @@ std::int32_t isp_tuning::GetCurrentExposureTimeAndGain(std::uint32_t &time,
     constexpr std::uint32_t kMaxTime = 100000;
 
     MI_ISP_AE_ExpoInfoType_t result {};
-    PRINT_ERRRET_INT(MI_ISP_AE_QueryExposureInfo(get_isp_devid(), get_isp_chnid(), &result));
+    SV_RETURN_STATUS_IF_ERROR("bsp.iq", MI_ISP_AE_QueryExposureInfo(get_isp_devid(), get_isp_chnid(), &result));
 
     time = clipRange(result.stExpoValueLong.u32US, kMinTime, kMaxTime);
 
@@ -301,18 +302,18 @@ std::int32_t isp_tuning::GetCurrentExposureTimeAndGain(std::uint32_t &time,
                            uiGainToTotalGain(kUiGainMax));
     gain = clipRange(totalGainToUiGain(total_gain), kUiGainMin, kUiGainMax);
 
-    // LOGI("SDK-ISP %s(ret %u, %u)", __FUNCTION__, time, gain);
+    // SV_LOG_INFO("bsp.iq", "SDK-ISP %s(ret %u, %u)", __FUNCTION__, time, gain);
     return 0;
 }
 
 std::int32_t isp_tuning::SetExposureGainRange(std::uint32_t minGain,
                                                  std::uint32_t maxGain)
 {
-    LOGI("SDK-ISP %s(%u, %u)", __FUNCTION__, minGain, maxGain);
+    SV_LOG_INFO("bsp.iq", "SDK-ISP %s(%u, %u)", __FUNCTION__, minGain, maxGain);
 
     if (minGain > maxGain)
     {
-        LOGE("SDK-ISP %s(minGain %u cannot greater than maxGain %u)",
+        SV_LOG_ERROR("bsp.iq", "SDK-ISP %s(minGain %u cannot greater than maxGain %u)",
              __FUNCTION__, minGain, maxGain);
         return -1;
     }
@@ -322,7 +323,7 @@ std::int32_t isp_tuning::SetExposureGainRange(std::uint32_t minGain,
     exposureGainRangeMin_ = minGain;
     exposureGainRangeMax_ = maxGain;
 
-    PRINT_ERRRET_INT(SetExposureTimeAndGainRangeInternal(exposureTimeRangeMin_,
+    SV_RETURN_STATUS_IF_ERROR("bsp.iq", SetExposureTimeAndGainRangeInternal(exposureTimeRangeMin_,
                                                          exposureTimeRangeMax_,
                                                          minGain,
                                                          maxGain));
@@ -336,7 +337,7 @@ std::int32_t isp_tuning::SetExposureMode(ExposureMode_e mode)
     if (mode == EXPOSURE_MODE_MANUAL)
     {
         sanitizeOriginalExposureLimit(__FUNCTION__);
-        PRINT_ERRRET_INT(SetExposureLimitMaxGain(
+        SV_RETURN_STATUS_IF_ERROR("bsp.iq", SetExposureLimitMaxGain(
             originalExpoLimit.u32MaxSensorGain,
             originalExpoLimit.u32MaxISPGain));
     }
@@ -346,7 +347,7 @@ std::int32_t isp_tuning::SetExposureMode(ExposureMode_e mode)
 
 std::int32_t isp_tuning::SetManualExposureGain(std::uint32_t gain)
 {
-    LOGI("SDK-ISP %s(%u)", __FUNCTION__, gain);
+    SV_LOG_INFO("bsp.iq", "SDK-ISP %s(%u)", __FUNCTION__, gain);
 
     gain = clipRange(gain, kUiGainMin, kUiGainMax);
     manualExposureGain_ = gain;
@@ -354,7 +355,7 @@ std::int32_t isp_tuning::SetManualExposureGain(std::uint32_t gain)
     sanitizeOriginalExposureLimit(__FUNCTION__);
 
     // 防止 Manual 模式运行期间仍保留 Auto 档位的增益上限。
-    PRINT_ERRRET_INT(SetExposureLimitMaxGain(
+    SV_RETURN_STATUS_IF_ERROR("bsp.iq", SetExposureLimitMaxGain(
         originalExpoLimit.u32MaxSensorGain,
         originalExpoLimit.u32MaxISPGain));
 
@@ -369,7 +370,7 @@ std::int32_t isp_tuning::SetManualExposureGain(std::uint32_t gain)
         originalExpoLimit.u32MaxISPGain);
     if (currentManualExpo.u32SensorGain == 0)
     {
-        LOGE("SDK-ISP %s invalid calc sensor gain: ui_gain=%u total_gain=%u originalLimit Sensor=%u~%u ISP=%u~%u",
+        SV_LOG_ERROR("bsp.iq", "SDK-ISP %s invalid calc sensor gain: ui_gain=%u total_gain=%u originalLimit Sensor=%u~%u ISP=%u~%u",
              __FUNCTION__,
              gain,
              total_gain,
@@ -385,7 +386,7 @@ std::int32_t isp_tuning::SetManualExposureGain(std::uint32_t gain)
 
     if (exposureMode_ == EXPOSURE_MODE_MANUAL)
     {
-        PRINT_ERRRET_INT(MI_ISP_AE_SetManualExpo(get_isp_devid(),
+        SV_RETURN_STATUS_IF_ERROR("bsp.iq", MI_ISP_AE_SetManualExpo(get_isp_devid(),
                                                  get_isp_chnid(),
                                                  &currentManualExpo));
     }
@@ -398,13 +399,13 @@ std::int32_t isp_tuning::SetExposureLimitMaxGain(
 {
     if (maxSensorGain == 0 || maxIspGain == 0)
     {
-        LOGE("SDK-ISP %s reject invalid max gain Sensor=%u ISP=%u",
+        SV_LOG_ERROR("bsp.iq", "SDK-ISP %s reject invalid max gain Sensor=%u ISP=%u",
              __FUNCTION__, maxSensorGain, maxIspGain);
         return -1;
     }
 
     MI_ISP_AE_ExpoLimitType_t exposure_limit {};
-    PRINT_ERRRET_INT(MI_ISP_AE_GetExposureLimit(get_isp_devid(),
+    SV_RETURN_STATUS_IF_ERROR("bsp.iq", MI_ISP_AE_GetExposureLimit(get_isp_devid(),
                                                 get_isp_chnid(),
                                                 &exposure_limit));
 
@@ -413,14 +414,14 @@ std::int32_t isp_tuning::SetExposureLimitMaxGain(
     if (exposure_limit.u32MaxSensorGain != maxSensorGain ||
         exposure_limit.u32MaxISPGain != maxIspGain)
     {
-        LOGD("SDK-ISP set exposure limit max_gain: Sensor %u -> %u, ISP %u -> %u",
+        SV_LOG_DEBUG("bsp.iq", "SDK-ISP set exposure limit max_gain: Sensor %u -> %u, ISP %u -> %u",
              exposure_limit.u32MaxSensorGain,
              maxSensorGain,
              exposure_limit.u32MaxISPGain,
              maxIspGain);
         exposure_limit.u32MaxSensorGain = maxSensorGain;
         exposure_limit.u32MaxISPGain = maxIspGain;
-        PRINT_ERRRET_INT(MI_ISP_AE_SetExposureLimit(get_isp_devid(),
+        SV_RETURN_STATUS_IF_ERROR("bsp.iq", MI_ISP_AE_SetExposureLimit(get_isp_devid(),
                                                     get_isp_chnid(),
                                                     &exposure_limit));
     }
@@ -435,7 +436,7 @@ void isp_tuning::sanitizeOriginalExposureLimit(const char *caller)
         return;
     }
 
-    LOGE("SDK-ISP %s recover invalid original exposure limit Sensor=%u~%u ISP=%u~%u -> Sensor=%u~%u ISP=%u~%u",
+    SV_LOG_ERROR("bsp.iq", "SDK-ISP %s recover invalid original exposure limit Sensor=%u~%u ISP=%u~%u -> Sensor=%u~%u ISP=%u~%u",
          caller == nullptr ? "unknown" : caller,
          originalExpoLimit.u32MinSensorGain,
          originalExpoLimit.u32MaxSensorGain,
@@ -464,7 +465,7 @@ std::int32_t isp_tuning::SetSharpnessLevel(std::uint32_t level)
     level = clipRange(level, kImageAdjustLevelMin, kImageAdjustLevelMax);
     sharpnessLevel_ = level;
 
-    LOGI("SDK-ISP %s(level=%u), ispdev:%d chn:%d",
+    SV_LOG_INFO("bsp.iq", "SDK-ISP %s(level=%u), ispdev:%d chn:%d",
          __FUNCTION__, level, get_isp_devid(), get_isp_chnid());
 
     // 每次都从初始化时读取的原始值开始计算。因此 0 档会完整恢复默认
@@ -559,10 +560,10 @@ std::int32_t isp_tuning::SetSharpnessLevel(std::uint32_t level)
         static_cast<std::uint16_t>(interpolateDefaultToMax(
             default_manual_ex_edge_gain, kEdgeGainMax, level));
 
-    PRINT_ERRRET_INT(MI_ISP_IQ_SetSharpness(get_isp_devid(),
+    SV_RETURN_STATUS_IF_ERROR("bsp.iq", MI_ISP_IQ_SetSharpness(get_isp_devid(),
                                             get_isp_chnid(),
                                             &temp));
-    PRINT_ERRRET_INT(MI_ISP_IQ_SetShpEx(get_isp_devid(),
+    SV_RETURN_STATUS_IF_ERROR("bsp.iq", MI_ISP_IQ_SetShpEx(get_isp_devid(),
                                         get_isp_chnid(),
                                         &temp_ex));
     return 0;
@@ -583,28 +584,28 @@ std::int32_t isp_tuning::ApplySlowMotionIqProfile()
                                         &snapshot.demosaic);
     if (ret != MI_SUCCESS)
     {
-        LOGE("SDK-ISP GetDemosaic for SLD failed: %#x", ret);
+        SV_LOG_ERROR("bsp.iq", "SDK-ISP GetDemosaic for SLD failed: %#x", ret);
         return ret;
     }
     ret = MI_ISP_IQ_GetFalseColor(get_isp_devid(), get_isp_chnid(),
                                    &snapshot.falseColor);
     if (ret != MI_SUCCESS)
     {
-        LOGE("SDK-ISP GetFalseColor for SLD failed: %#x", ret);
+        SV_LOG_ERROR("bsp.iq", "SDK-ISP GetFalseColor for SLD failed: %#x", ret);
         return ret;
     }
     ret = MI_ISP_IQ_GetSharpness(get_isp_devid(), get_isp_chnid(),
                                   &snapshot.sharpness);
     if (ret != MI_SUCCESS)
     {
-        LOGE("SDK-ISP GetSharpness for SLD failed: %#x", ret);
+        SV_LOG_ERROR("bsp.iq", "SDK-ISP GetSharpness for SLD failed: %#x", ret);
         return ret;
     }
     ret = MI_ISP_IQ_GetShpEx(get_isp_devid(), get_isp_chnid(),
                               &snapshot.sharpnessEx);
     if (ret != MI_SUCCESS)
     {
-        LOGE("SDK-ISP GetShpEx for SLD failed: %#x", ret);
+        SV_LOG_ERROR("bsp.iq", "SDK-ISP GetShpEx for SLD failed: %#x", ret);
         return ret;
     }
 
@@ -648,17 +649,17 @@ std::int32_t isp_tuning::ApplySlowMotionIqProfile()
     }
     if (ret != MI_SUCCESS)
     {
-        LOGE("SDK-ISP apply SLD IQ profile failed: %#x", ret);
+        SV_LOG_ERROR("bsp.iq", "SDK-ISP apply SLD IQ profile failed: %#x", ret);
         const std::int32_t restore_ret = RestoreSlowMotionIqProfileLocked();
         if (restore_ret != MI_SUCCESS)
         {
-            LOGE("SDK-ISP restore SLD IQ profile after apply failure failed: %#x",
+            SV_LOG_ERROR("bsp.iq", "SDK-ISP restore SLD IQ profile after apply failure failed: %#x",
                  restore_ret);
         }
         return ret;
     }
 
-    LOGI("SDK-ISP applied SLD IQ profile, dev:%d chn:%d", get_isp_devid(),
+    SV_LOG_INFO("bsp.iq", "SDK-ISP applied SLD IQ profile, dev:%d chn:%d", get_isp_devid(),
          get_isp_chnid());
     return MI_SUCCESS;
 }
@@ -707,7 +708,7 @@ std::int32_t isp_tuning::RestoreSlowMotionIqProfileLocked()
     if (first_error == MI_SUCCESS)
     {
         slowMotionIqProfileActive_ = false;
-        LOGI("SDK-ISP restored SLD IQ profile, dev:%d chn:%d", get_isp_devid(),
+        SV_LOG_INFO("bsp.iq", "SDK-ISP restored SLD IQ profile, dev:%d chn:%d", get_isp_devid(),
              get_isp_chnid());
     }
     return first_error;
@@ -723,7 +724,7 @@ std::int32_t isp_tuning::SetDenoise2DLevelInternal(std::uint32_t level)
 
     level = clipRange(level, kImageAdjustLevelMin, kImageAdjustLevelMax);
 
-    LOGI("SDK-ISP %s(level=%u), ispdev:%d chn:%d",
+    SV_LOG_INFO("bsp.iq", "SDK-ISP %s(level=%u), ispdev:%d chn:%d",
          __FUNCTION__, level, get_isp_devid(), get_isp_chnid());
 
     // 每次都根据初始化快照重新生成全部参数：0 档恢复 IQ Bin 原始参数，
@@ -792,15 +793,15 @@ std::int32_t isp_tuning::SetDenoise2DLevelInternal(std::uint32_t level)
                 level));
     }
 
-    PRINT_ERRRET_INT(MI_ISP_IQ_SetNrDeSpike(get_isp_devid(),
+    SV_RETURN_STATUS_IF_ERROR("bsp.iq", MI_ISP_IQ_SetNrDeSpike(get_isp_devid(),
                                             get_isp_chnid(),
                                             &temp_nr_despike));
 #ifdef SV_ISP_SSC369G
-    PRINT_ERRRET_INT(MI_ISP_IQ_SetNrLuma(get_isp_devid(),
+    SV_RETURN_STATUS_IF_ERROR("bsp.iq", MI_ISP_IQ_SetNrLuma(get_isp_devid(),
                                          get_isp_chnid(),
                                          &temp_nr_luma));
 #endif
-    PRINT_ERRRET_INT(MI_ISP_IQ_SetNrLumaAdv(get_isp_devid(),
+    SV_RETURN_STATUS_IF_ERROR("bsp.iq", MI_ISP_IQ_SetNrLumaAdv(get_isp_devid(),
                                             get_isp_chnid(),
                                             &temp_nr_luma_adv));
     return 0;
@@ -814,7 +815,7 @@ std::int32_t isp_tuning::SetExposureTimeAndGainRangeInternal(
 {
     if (minTime > maxTime)
     {
-        LOGE("SDK-ISP %s(minTime %u cannot greater than maxTime %u)",
+        SV_LOG_ERROR("bsp.iq", "SDK-ISP %s(minTime %u cannot greater than maxTime %u)",
              __FUNCTION__, minTime, maxTime);
         return -1;
     }
@@ -822,25 +823,25 @@ std::int32_t isp_tuning::SetExposureTimeAndGainRangeInternal(
     const AutoGainProfile *profile = findAutoGainProfile(minGain, maxGain);
     if (profile == nullptr)
     {
-        LOGE("SDK-ISP %s unsupported auto ISO range %u~%u",
+        SV_LOG_ERROR("bsp.iq", "SDK-ISP %s unsupported auto ISO range %u~%u",
              __FUNCTION__, minGain, maxGain);
         return -1;
     }
 
     const std::uint32_t total_max_gain = uiGainToTotalGain(profile->maxUiGain);
 
-    LOGI("SDK-ISP %s(ui_gain=%u~%u, total_max_gain=%u, max_sensor_gain=%u, max_isp_gain=%u, points=%u)",
+    SV_LOG_INFO("bsp.iq", "SDK-ISP %s(ui_gain=%u~%u, total_max_gain=%u, max_sensor_gain=%u, max_isp_gain=%u, points=%u)",
          __FUNCTION__, minGain, maxGain, total_max_gain,
          profile->maxSensorGain, profile->maxIspGain, profile->numPoints);
 
     MI_ISP_AE_ExpoTableType_t exposure_table {};
-    PRINT_ERRRET_INT(MI_ISP_AE_GetPlainLongExpoTable(get_isp_devid(),
+    SV_RETURN_STATUS_IF_ERROR("bsp.iq", MI_ISP_AE_GetPlainLongExpoTable(get_isp_devid(),
                                                       get_isp_chnid(),
                                                       &exposure_table));
     if (profile->numPoints == 0 ||
         profile->numPoints > MI_ISP_AE_LUT_16)
     {
-        LOGE("SDK-ISP %s invalid auto profile points=%u",
+        SV_LOG_ERROR("bsp.iq", "SDK-ISP %s invalid auto profile points=%u",
              __FUNCTION__, profile->numPoints);
         return -1;
     }
@@ -862,13 +863,13 @@ std::int32_t isp_tuning::SetExposureTimeAndGainRangeInternal(
     const std::uint32_t last_index = exposure_table.u32NumPoints - 1;
     exposure_table.stExpoTbl[last_index].u32TotalGain = total_max_gain;
     exposure_table.stExpoTbl[last_index].u32SensorGain = profile->maxSensorGain;
-    PRINT_ERRRET_INT(MI_ISP_AE_SetPlainLongExpoTable(get_isp_devid(),
+    SV_RETURN_STATUS_IF_ERROR("bsp.iq", MI_ISP_AE_SetPlainLongExpoTable(get_isp_devid(),
                                                       get_isp_chnid(),
                                                       &exposure_table));
 
     // The ISP derives exposure limits from the table when it is loaded, so
     // apply the UI-selected gain limit after the table to make it final.
-    PRINT_ERRRET_INT(SetExposureLimitMaxGain(profile->maxSensorGain,
+    SV_RETURN_STATUS_IF_ERROR("bsp.iq", SetExposureLimitMaxGain(profile->maxSensorGain,
                                               profile->maxIspGain));
     return 0;
 }
@@ -895,13 +896,13 @@ std::int32_t isp_tuning::SetExposureCompensationLevelInternal(std::uint32_t leve
 
     if (exposureMode_ == EXPOSURE_MODE_FOLLOW)
     {
-        PRINT_ERRRET_INT(SetExposureFollowInfoInternal(lastFollowInfoShutter,
+        SV_RETURN_STATUS_IF_ERROR("bsp.iq", SetExposureFollowInfoInternal(lastFollowInfoShutter,
                                                        lastFollowInfoGain,
                                                        lastFollowInfoFnumber));
     }
     else
     {
-        PRINT_ERRRET_INT(MI_ISP_AE_SetEvComp(get_isp_devid(), get_isp_chnid(), &temp));
+        SV_RETURN_STATUS_IF_ERROR("bsp.iq", MI_ISP_AE_SetEvComp(get_isp_devid(), get_isp_chnid(), &temp));
     }
     return 0;
 }

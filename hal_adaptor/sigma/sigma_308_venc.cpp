@@ -1,5 +1,7 @@
+#include "utils/logging.h"
 #include "sigma_308_venc.h"
 #include "bsp/308g/venc.h"
+#include "bsp/308g/venc_profiles.h"
 #include <limits>
 
 namespace hal_adaptor {
@@ -37,9 +39,21 @@ std::int32_t validate_config(const hal::venc_config& config)
 
 }
 
+std::int32_t sigma_308_venc::get_supported_profiles(std::vector<hal::venc_profile>& profiles) const
+{
+    std::vector<hal::venc_profile> result;
+    for (const auto& item : bsp_308g::get_venc_profiles()) {
+        const auto codec = item.codec == bsp_308g::profile_codec::h264 ? hal::video_codec::H264 :
+            item.codec == bsp_308g::profile_codec::h265 ? hal::video_codec::H265 : hal::video_codec::MJPEG;
+        result.push_back({codec, item.width, item.height, item.fps, 1, item.bitrate_bps});
+    }
+    profiles.swap(result);
+    return hal::CONTROL_OK;
+}
+
 sigma_308_venc::~sigma_308_venc()
 {
-    if (stop() != 0) { LOGD("308G VENC: destructor stop failed"); }
+    if (stop() != 0) { SV_LOG_ERROR("adaptor.venc", "308G VENC: destructor stop failed"); }
     m_bsp.reset();
 }
 

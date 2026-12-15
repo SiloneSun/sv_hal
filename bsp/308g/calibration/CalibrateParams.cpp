@@ -1,9 +1,9 @@
 // SX_MP_PORT_BEGIN: from base e7418c7ba1d3d757fd78030539a1e610beac1484, author liu <liulixiang@seevision.cn>, local snapshot of sv_stream_demo/camera/calibrateparams/CalibrateParams.cpp
+#include "utils/logging.h"
 #include "CalibrateParams.h"
 #include <math.h>
 #define CAL_DEBUG 1
 
-#define DBG_PRINT() printf("%s, %d\n", __FUNCTION__, __LINE__)
 
 /*! @brief Sensor bayer raw pixel order */
 typedef enum {
@@ -331,7 +331,7 @@ int32_t CalibrateParams::afCalibrate(AfParameterOtp_t afParameter,MI_ISP_AF_Moto
     afMid = afParameter.afMid;
     afMacro = afParameter.afMacro;
     if (NULL == afMotorPara) {
-        printf("[CalibrateParams] afCalibrate afMotorPara == NULL \n");
+        SV_LOG_ERROR("bsp.calibration", "[CalibrateParams] afCalibrate afMotorPara == NULL \n");
         result = -2;
         return result;
     }
@@ -339,10 +339,10 @@ int32_t CalibrateParams::afCalibrate(AfParameterOtp_t afParameter,MI_ISP_AF_Moto
     afMacro = (int32_t)(( 42 * afMid - 7 * afMacro) / 35 + 0.5);
     afInf -=5;
 
-    printf("[CalibrateParams] afCalibrate after convert afInf = %d afMid = %d afMacro = %d", afInf, afMid, afMacro);
+    SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] afCalibrate after convert afInf = %d afMid = %d afMacro = %d", afInf, afMid, afMacro);
     // MI_ISP_AF_MotorType_t m_afMotorPara; //mstar af parameter
     // if (0 != MI_ISP_AF_GetMotor(0, 0, &m_afMotorPara)) {
-    //     printf("[CalibrateParams] afCalibrate MI_ISP_AF_GetMotor error\n");
+    //     SV_LOG_ERROR("bsp.calibration", "[CalibrateParams] afCalibrate MI_ISP_AF_GetMotor error\n");
     //     result = -3;
     //     return result;
     // }
@@ -355,10 +355,10 @@ int32_t CalibrateParams::afCalibrate(AfParameterOtp_t afParameter,MI_ISP_AF_Moto
 }
 
 int32_t CalibrateParams::lscParaConvert(MI_ISP_IQ_AlscType_t* alscPara, SensorModelType sensorType, uint8_t lscBaseIndex, CalibrateParamsConfig_t &calibraParConfig)
-{DBG_PRINT();
+{SV_LOG_TRACE("bsp.calibration", "trace");
     if (static_cast<unsigned int>(sensorType) >= goldenLscParaCount)
     {
-        printf("[CalibrateParams] missing golden LSC data: sensorType=%d, golden_count=%u\n",
+        SV_LOG_ERROR("bsp.calibration", "[CalibrateParams] missing golden LSC data: sensorType=%d, golden_count=%u\n",
                static_cast<int>(sensorType), goldenLscParaCount);
         return -1;
     }
@@ -395,12 +395,12 @@ int32_t CalibrateParams::lscParaConvert(MI_ISP_IQ_AlscType_t* alscPara, SensorMo
         gridGb[i / 2] = ((goldenLscPara[sensorType][i + OTP_LSC_UNIT_SIZE * 2]) << 8 | goldenLscPara[sensorType][i + OTP_LSC_UNIT_SIZE * 2+ 1]);
         gridB[i / 2] = ((goldenLscPara[sensorType][i + OTP_LSC_UNIT_SIZE * 3]) << 8 | goldenLscPara[sensorType][i + OTP_LSC_UNIT_SIZE * 3+ 1]);
     }
-DBG_PRINT();
-    // printf("[CalibrateParams] lscParaConvert :golden top-lef %d %d %d %d",gridGr[0],gridR[0],gridB[0],gridGb[0]);
-    // printf("[CalibrateParams] lscParaConvert :golden top-lef %d %d %d %d",gridGr[0],gridR[0],gridB[0],gridGb[0]);
-    // printf("[CalibrateParams] lscParaConvert :golden top-right %d %d %d %d",gridGr[14],gridR[14],gridB[14],gridGb[14]);
-    // printf("[CalibrateParams] lscParaConvert :golden bottom-lef %d %d %d %d",gridGr[210],gridR[210],gridB[210],gridGb[210]);
-    // printf("[CalibrateParams] lscParaConvert :golden bottom-right %d %d %d %d",gridGr[224],gridR[224],gridB[224],gridGb[224]);
+SV_LOG_TRACE("bsp.calibration", "trace");
+    // SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert :golden top-lef %d %d %d %d",gridGr[0],gridR[0],gridB[0],gridGb[0]);
+    // SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert :golden top-lef %d %d %d %d",gridGr[0],gridR[0],gridB[0],gridGb[0]);
+    // SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert :golden top-right %d %d %d %d",gridGr[14],gridR[14],gridB[14],gridGb[14]);
+    // SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert :golden bottom-lef %d %d %d %d",gridGr[210],gridR[210],gridB[210],gridGb[210]);
+    // SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert :golden bottom-right %d %d %d %d",gridGr[224],gridR[224],gridB[224],gridGb[224]);
     image_resize_16(gridGr,goldenDstGridGr, OTP_LSC_TABLE_ORIG_X, OTP_LSC_TABLE_ORIG_Y, OTP_LSC_TABLE_ORIG_X, OTP_LSC_TABLE_X, OTP_LSC_TABLE_Y, OTP_LSC_TABLE_X);
     image_resize_16(gridR,goldenDstGridR, OTP_LSC_TABLE_ORIG_X, OTP_LSC_TABLE_ORIG_Y, OTP_LSC_TABLE_ORIG_X, OTP_LSC_TABLE_X, OTP_LSC_TABLE_Y, OTP_LSC_TABLE_X);
     image_resize_16(gridB,goldenDstGridB, OTP_LSC_TABLE_ORIG_X, OTP_LSC_TABLE_ORIG_Y, OTP_LSC_TABLE_ORIG_X, OTP_LSC_TABLE_X, OTP_LSC_TABLE_Y, OTP_LSC_TABLE_X);
@@ -414,19 +414,19 @@ DBG_PRINT();
         gridGb[i / 2] = ((mLscPara[i + OTP_LSC_UNIT_SIZE * 2] << 8) | mLscPara[i + OTP_LSC_UNIT_SIZE * 2 + 1]);
         gridB[i / 2] = ((mLscPara[i + OTP_LSC_UNIT_SIZE * 3] << 8) | mLscPara[i + OTP_LSC_UNIT_SIZE * 3 + 1]);
     }
-    // printf("[CalibrateParams] lscParaConvert :unit top-lef %d %d %d %d",gridGr[0],gridR[0],gridB[0],gridGb[0]);
-    // printf("[CalibrateParams] lscParaConvert :unit top-right %d %d %d %d",gridGr[14],gridR[14],gridB[14],gridGb[14]);
-    // printf("[CalibrateParams] lscParaConvert :unit bottom-lef %d %d %d %d",gridGr[210],gridR[210],gridB[210],gridGb[210]);
-    // printf("[CalibrateParams] lscParaConvert :unit bottom-right %d %d %d %d",gridGr[224],gridR[224],gridB[224],gridGb[224]);
+    // SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert :unit top-lef %d %d %d %d",gridGr[0],gridR[0],gridB[0],gridGb[0]);
+    // SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert :unit top-right %d %d %d %d",gridGr[14],gridR[14],gridB[14],gridGb[14]);
+    // SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert :unit bottom-lef %d %d %d %d",gridGr[210],gridR[210],gridB[210],gridGb[210]);
+    // SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert :unit bottom-right %d %d %d %d",gridGr[224],gridR[224],gridB[224],gridGb[224]);
 
     image_resize_16(gridGr,dstGridGr, OTP_LSC_TABLE_ORIG_X, OTP_LSC_TABLE_ORIG_Y, OTP_LSC_TABLE_ORIG_X, OTP_LSC_TABLE_X, OTP_LSC_TABLE_Y, OTP_LSC_TABLE_X);
     image_resize_16(gridR,dstGridR, OTP_LSC_TABLE_ORIG_X, OTP_LSC_TABLE_ORIG_Y, OTP_LSC_TABLE_ORIG_X, OTP_LSC_TABLE_X, OTP_LSC_TABLE_Y, OTP_LSC_TABLE_X);
     image_resize_16(gridB,dstGridB, OTP_LSC_TABLE_ORIG_X, OTP_LSC_TABLE_ORIG_Y, OTP_LSC_TABLE_ORIG_X, OTP_LSC_TABLE_X, OTP_LSC_TABLE_Y, OTP_LSC_TABLE_X);
     image_resize_16(gridGb,dstGridGb, OTP_LSC_TABLE_ORIG_X, OTP_LSC_TABLE_ORIG_Y, OTP_LSC_TABLE_ORIG_X, OTP_LSC_TABLE_X, OTP_LSC_TABLE_Y, OTP_LSC_TABLE_X);
 
-    // switch (fisrtPixel) {DBG_PRINT();
+    // switch (fisrtPixel) {SV_LOG_TRACE("bsp.calibration", "trace");
     //     case CUS_BAYER_RG:
-    //         printf("[CalibrateParams] lscParaConvert CUS_BAYER_RG");
+    //         SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert CUS_BAYER_RG");
     //         tempGr = dstGridGr;
     //         tempGrGolden = goldenDstGridGr;
     //         dstGridGr = dstGridB;
@@ -442,7 +442,7 @@ DBG_PRINT();
     //         goldenDstGridGb = tempRGolden;
     //         break;
     //     case CUS_BAYER_BG:
-    //         printf("[CalibrateParams] lscParaConvert CUS_BAYER_BG");
+    //         SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert CUS_BAYER_BG");
     //         tempGr = dstGridGr;
     //         tempGrGolden = goldenDstGridGr;
     //         dstGridGr = dstGridR;
@@ -458,7 +458,7 @@ DBG_PRINT();
     //         goldenDstGridGb = tempBGolden;
     //         break;
     //     case CUS_BAYER_GR:
-    //         printf("[CalibrateParams] lscParaConvert CUS_BAYER_GR");
+    //         SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert CUS_BAYER_GR");
     //         tempGr = dstGridGr;
     //         tempGrGolden = goldenDstGridGr;
     //         dstGridGr = dstGridGb;
@@ -474,7 +474,7 @@ DBG_PRINT();
     //         goldenDstGridR = tempBGolden;
     //         break;
     // }
-    if (lscWinInfo.FullSizeHeight != lscWinInfo.LscFullSizeHeight || lscWinInfo.FullSizeWith != lscWinInfo.LscFullSizeWith) {DBG_PRINT();
+    if (lscWinInfo.FullSizeHeight != lscWinInfo.LscFullSizeHeight || lscWinInfo.FullSizeWith != lscWinInfo.LscFullSizeWith) {SV_LOG_TRACE("bsp.calibration", "trace");
         ScaleTables(&dstGridGr[0], &dstGridGr[0], lscWinInfo.FullSizeWith, lscWinInfo.FullSizeHeight,
         lscWinInfo.LscFullSizeWith, lscWinInfo.LscFullSizeHeight, lscWinInfo.Xoffset, lscWinInfo.Yoffset , 1, 1);
 
@@ -500,10 +500,10 @@ DBG_PRINT();
         ScaleTables(&goldenDstGridGr[0], &goldenDstGridGr[0], lscWinInfo.FullSizeWith, lscWinInfo.FullSizeHeight,
         lscWinInfo.LscFullSizeWith, lscWinInfo.LscFullSizeHeight, lscWinInfo.Xoffset, lscWinInfo.Yoffset , 1, 1);
     }
-    printf("\n[CalibrateParams] lscParaConvert \
+    SV_LOG_DEBUG("bsp.calibration", "\n[CalibrateParams] lscParaConvert \
     lscWinInfo.FullSizeHeight%d lscWinInfo.LscFullSizeHeight%d lscWinInfo.FullSizeWith%d lscWinInfo.LscFullSizeWith%d fisrtPixel %d\n",
     lscWinInfo.FullSizeHeight, lscWinInfo.LscFullSizeHeight, lscWinInfo.FullSizeWith, lscWinInfo.LscFullSizeWith);
-    if (sensorDiffLscOtp) {DBG_PRINT();
+    if (sensorDiffLscOtp) {SV_LOG_TRACE("bsp.calibration", "trace");
         head2TailExchange(&dstGridGr[0], OTP_LSC_TABLE_X * OTP_LSC_TABLE_Y);
         head2TailExchange(&dstGridR[0], OTP_LSC_TABLE_X * OTP_LSC_TABLE_Y);
         head2TailExchange(&dstGridB[0], OTP_LSC_TABLE_X * OTP_LSC_TABLE_Y);
@@ -521,23 +521,23 @@ DBG_PRINT();
             m_MeshConvertBuffer.meshInTableR[y][i] = (((float) goldenDstGridR[i] / dstGridR[i]) * alscPara->u16TableR[y][i]);
             m_MeshConvertBuffer.meshInTableB[y][i] = (((float)  goldenDstGridB[i] / dstGridB[i]) * alscPara->u16TableB[y][i]);
         }
-        // printf("");
-        // printf("[CalibrateParams] lscParaConvert :Convert top-lef %f %f %f", m_MeshConvertBuffer.meshInTableG[y][0], m_MeshConvertBuffer.meshInTableR[y][0], m_MeshConvertBuffer.meshInTableB[y][0]);
-        // printf("[CalibrateParams] lscParaConvert :Convert top-right %f %f %f", m_MeshConvertBuffer.meshInTableG[y][26], m_MeshConvertBuffer.meshInTableR[y][26], m_MeshConvertBuffer.meshInTableB[y][26]);
-        // printf("[CalibrateParams] lscParaConvert :Convert bottom-lef %f %f %f", m_MeshConvertBuffer.meshInTableG[y][432], m_MeshConvertBuffer.meshInTableR[y][432], m_MeshConvertBuffer.meshInTableB[y][432]);
-        // printf("[CalibrateParams] lscParaConvert :Convert bottom-right %f %f %f", m_MeshConvertBuffer.meshInTableG[y][458], m_MeshConvertBuffer.meshInTableR[y][458], m_MeshConvertBuffer.meshInTableB[y][458]);
+        // SV_LOG_DEBUG("bsp.calibration", "");
+        // SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert :Convert top-lef %f %f %f", m_MeshConvertBuffer.meshInTableG[y][0], m_MeshConvertBuffer.meshInTableR[y][0], m_MeshConvertBuffer.meshInTableB[y][0]);
+        // SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert :Convert top-right %f %f %f", m_MeshConvertBuffer.meshInTableG[y][26], m_MeshConvertBuffer.meshInTableR[y][26], m_MeshConvertBuffer.meshInTableB[y][26]);
+        // SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert :Convert bottom-lef %f %f %f", m_MeshConvertBuffer.meshInTableG[y][432], m_MeshConvertBuffer.meshInTableR[y][432], m_MeshConvertBuffer.meshInTableB[y][432]);
+        // SV_LOG_DEBUG("bsp.calibration", "[CalibrateParams] lscParaConvert :Convert bottom-right %f %f %f", m_MeshConvertBuffer.meshInTableG[y][458], m_MeshConvertBuffer.meshInTableR[y][458], m_MeshConvertBuffer.meshInTableB[y][458]);
     }
 
     return result;
 }
 
 int32_t CalibrateParams::lscCalibrate(SensorLscWinSizeInfo_t lscWinInfo, MI_ISP_IQ_AlscType_t* alscPara)
-{DBG_PRINT();
+{SV_LOG_TRACE("bsp.calibration", "trace");
     uint8_t result = 0;
     float min = 1024;
     float ratio = 0;
-    if (NULL == alscPara) {DBG_PRINT();
-        printf("[CalibrateParams] lscCalibrate alscPara == NULL ");
+    if (NULL == alscPara) {SV_LOG_TRACE("bsp.calibration", "trace");
+        SV_LOG_ERROR("bsp.calibration", "[CalibrateParams] lscCalibrate alscPara == NULL ");
         result = -1;
         return result;
     }
@@ -545,7 +545,7 @@ int32_t CalibrateParams::lscCalibrate(SensorLscWinSizeInfo_t lscWinInfo, MI_ISP_
             && ((lscWinInfo.SensorOutWith == lscWinInfo.FullSizeWith) && (lscWinInfo.SensorOutHeight == lscWinInfo.FullSizeHeight)))
             || (((lscWinInfo.SensorOutWith == lscWinInfo.VpeInputWith) && (lscWinInfo.SensorOutHeight == lscWinInfo.VpeInputHeight))
             && ((lscWinInfo.SensorOutWith == lscWinInfo.LscFullSizeWith) && (lscWinInfo.SensorOutHeight == lscWinInfo.LscFullSizeHeight)))) {
-        printf("\n [CalibrateParams] lscCalibrate full size and binning skip Scale \n");
+        SV_LOG_DEBUG("bsp.calibration", "\n [CalibrateParams] lscCalibrate full size and binning skip Scale \n");
         for (int y = 0; y < 3; y++) {
             for (uint32_t i = 0 ;i < OTP_LSC_TABLE_X * OTP_LSC_TABLE_Y ;i++) {
                 alscPara->u16TableG[y][i] =  (uint16_t)(m_MeshConvertBuffer.meshInTableG[y][i] + 0.5);
@@ -573,7 +573,7 @@ int32_t CalibrateParams::lscCalibrate(SensorLscWinSizeInfo_t lscWinInfo, MI_ISP_
             }
         }
     } else {
-        printf("\n [CalibrateParams] lscCalibrate lsc scale convert \n");
+        SV_LOG_DEBUG("bsp.calibration", "\n [CalibrateParams] lscCalibrate lsc scale convert \n");
         for (int y = 0; y < 3; y++) {
             ScaleTables(&m_MeshConvertBuffer.meshInTableG[y][0], &alscPara->u16TableG[y][0], lscWinInfo.LscFullSizeWith, lscWinInfo.LscFullSizeHeight,
                 lscWinInfo.VpeInputWith, lscWinInfo.VpeInputHeight, lscWinInfo.Xoffset, lscWinInfo.Yoffset, 1, 1);
@@ -616,7 +616,7 @@ int32_t CalibrateParams::lscCalibrate(SensorLscWinSizeInfo_t lscWinInfo, MI_ISP_
 //alscPara： 从ISP中获取到的效果参数
 //dstCropInfo :MI_ISP_GetInputPortCrop( get_isp_devid(), get_isp_chnid(), &stCropInfo); 当前isp处理的尺寸
 int32_t CalibrateParams::lscCalibrateManualCrop(MI_SNR_Res_t stCurRes, MI_ISP_IQ_AlscType_t* alscPara, MI_SYS_WindowRect_t dstCropInfo)
-{DBG_PRINT();
+{SV_LOG_TRACE("bsp.calibration", "trace");
     uint8_t result = 0;
     float min = 1024;
     float ratio = 0;
@@ -625,16 +625,16 @@ int32_t CalibrateParams::lscCalibrateManualCrop(MI_SNR_Res_t stCurRes, MI_ISP_IQ
 
     if((stCurRes.stCropRect.u16Width == dstCropInfo.u16Width) && (stCurRes.stCropRect.u16Height == dstCropInfo.u16Height))
     {
-        printf("\n[CalibrateParams] lscCalibrateManualCrop input = output not need crop \n");
+        SV_LOG_DEBUG("bsp.calibration", "\n[CalibrateParams] lscCalibrateManualCrop input = output not need crop \n");
         return result;
     }
     if (NULL == alscPara) {
-        printf("\n[CalibrateParams] lscCalibrateManualCrop alscPara == NULL \n");
+        SV_LOG_ERROR("bsp.calibration", "\n[CalibrateParams] lscCalibrateManualCrop alscPara == NULL \n");
         result = -1;
         return result;
     }
 
-    printf("\n [lscCalibrateManualCrop]  before %d %d %d %d \n",alscPara->u16TableG[0][0],alscPara->u16TableG[1][0],alscPara->u16TableG[2][0]);
+    SV_LOG_DEBUG("bsp.calibration", "\n [lscCalibrateManualCrop]  before %d %d %d \n",alscPara->u16TableG[0][0],alscPara->u16TableG[1][0],alscPara->u16TableG[2][0]);
     for (int y = 0; y < 3; y++) {
         ScaleTables(&alscPara->u16TableG[y][0], &tempAlscPara.u16TableG[y][0], stCurRes.stCropRect.u16Width, stCurRes.stCropRect.u16Height,
             dstCropInfo.u16Width, dstCropInfo.u16Height, dstCropInfo.u16X, dstCropInfo.u16Y, 1, 1);
@@ -669,7 +669,7 @@ int32_t CalibrateParams::lscCalibrateManualCrop(MI_SNR_Res_t stCurRes, MI_ISP_IQ
         }
     }
     alscPara = &tempAlscPara;
-    printf("\n [lscCalibrateManualCrop]  after %d %d %d %d\n",alscPara->u16TableG[0][0],alscPara->u16TableG[1][0],alscPara->u16TableG[2][0]);
+    SV_LOG_DEBUG("bsp.calibration", "\n [lscCalibrateManualCrop]  after %d %d %d\n",alscPara->u16TableG[0][0],alscPara->u16TableG[1][0],alscPara->u16TableG[2][0]);
     return result;
 }
 // SX_MP_PORT_END: from base e7418c7ba1d3d757fd78030539a1e610beac1484

@@ -2,6 +2,7 @@
 #define HAL_PIPELINE_H
 #include "hal_base_node.h"
 #include "hal_pipeline_backend.h"
+#include "hal_node_identity.h"
 #include <atomic>
 #include <cstddef>
 #include <functional>
@@ -44,6 +45,9 @@ public:
     std::int8_t clear_nodes();
 
     std::shared_ptr<node> get_node(std::string name);
+    std::shared_ptr<node> get_node(HW_TYPE type, node_id id) {
+        return get_node(make_node_name(type, id));
+    }
     // 建立逻辑连接；不因 connect 开始传帧，实际导通由节点 start 控制。
     std::int8_t connect(hal_node_port_out* out, hal_node_port_in* in);
     std::int8_t disconnect(hal_node_port_out* out, hal_node_port_in* in);
@@ -54,11 +58,16 @@ public:
     // 任一步请求失败都会自动撤回本次准备，不能以回调最终返回 0 掩盖错误。
     // 返回准备原始错误；失败后还须查询 feature_cleanup_status，检查内部撤回是否完成。
     using node_creator = std::function<std::shared_ptr<node>()>;
+    using node_result_creator = std::function<node_creation_result()>;
     class resource_request {
     public:
         resource_request(const resource_request&) = delete;
         resource_request& operator=(const resource_request&) = delete;
         std::int8_t acquire_node(const std::string& name, const node_creator& create);
+        // 不持有 factory：调用方提供带状态的创建回调。
+        std::int8_t acquire_node(HW_TYPE type, node_id id, const node_result_creator& create);
+        std::int8_t connect(HW_TYPE upstream, node_id upstream_id, std::uint32_t output,
+                            HW_TYPE downstream, node_id downstream_id, std::uint32_t input);
         std::int8_t connect(const std::string& upstream, std::uint32_t output,
                             const std::string& downstream, std::uint32_t input);
         // 对已申请节点执行可撤回配置；restore 在 release/准备失败时逆序执行。
@@ -66,8 +75,12 @@ public:
         // 回调不得保存 request，不得再次控制 pipeline；须由调用方保证配置独占。
         std::int8_t configure(const std::function<std::int8_t()>& apply,
                               const std::function<std::int8_t()>& restore);
+        // 同一 feature 内 key 唯一；需要参与重配的配置必须用具名入口登记。
+        std::int8_t configure(std::string key, const std::function<std::int8_t()>& apply,
+                              const std::function<std::int8_t()>& restore);
     private:
         friend class pipeline;
+        std::int8_t acquire_named_node(const std::string& name, const node_result_creator& create);
         resource_request(pipeline& owner, const std::string& feature)
             : m_owner(owner), m_feature(feature) {}
         pipeline& m_owner;
@@ -81,6 +94,49 @@ public:
     std::int8_t release_feature(std::string feature);
     std::int8_t start_feature(std::string feature);
     std::int8_t stop_feature(std::string feature);
+    struct configuration_change {
+        std::function<std::int8_t()> apply;
+        // apply 即使部分失败/抛异常也会执行 rollback；允许失败后重试。
+        std::function<std::int8_t()> rollback;
+    };
+    struct configuration_cleanup {
+        std::string feature;
+        std::string key;
+        // 重配成功后替换原具名配置的释放操作，不是本次失败回退操作。
+        std::function<std::int8_t()> restore_on_release;
+    };
+    struct input_ready_configuration {
+        // pipeline 登记的节点名称，可用 make_node_name(type, id) 生成。
+        std::string node_name;
+        // 该节点全部输入连接已恢复、所有输出尚未连接且尚未启动时调用。
+        std::function<std::int8_t()> apply;
+        // 恢复旧配置时在同一时机执行。即使 apply 未执行也可能调用，
+        // 每次恢复重试都可能再次执行，必须是可重复的旧配置设置操作。
+        // 不是释放资源/递减计数的撤销函数；失败保持节点停止以供重试。
+        std::function<std::int8_t()> restore;
+    };
+    struct reconfiguration_plan {
+        // 声明允许暂停/重配的全部 feature；遗漏共享节点使用者则拒绝。
+        // App 须先检查业务许可（例如正在录像不能参加 Sensor 换档）。
+        std::vector<std::string> features;
+        std::vector<configuration_change> changes;
+        // 每个参与 feature 的具名配置必须恰好有一条更新，即使保持原恢复逻辑。
+        std::vector<configuration_cleanup> cleanups;
+        // 每节点最多一项；按拓扑而非列表顺序执行。可单独使用此阶段。
+        std::vector<input_ready_configuration> input_ready;
+    };
+    // 首版拓扑及 HAL 对象固定：不新增/删除节点、逻辑连接或申请。
+    // 暂停参与功能的全部节点、解除 adaptor 连接、应用配置、恢复连接和运行。
+    // 回调只可重配参与节点及内部 BSP；不得异步使用、调用 pipeline 控制、
+    // 修改其他节点、切换拓扑或留存临时引用；需要重建的模块仍用同一 HAL 对象。
+    // 成功才替换 release 恢复记录；失败返回原错误，并尝试恢复旧配置和运行。
+    // 查询 reconfiguration_status 可区分已恢复和仍待恢复，后者只可重试恢复。
+    // 恢复未完成时 pipeline 会保存回调，捕获对象须存活到恢复完成/析构。
+    // connect 返回错误须不保留本次连接；抛异常时状态不明，保留记录供拆除。
+    // disconnect 失败不解释为“已经断开”，仍保留错误以供重试。
+    std::int8_t reconfigure_features(reconfiguration_plan plan);
+    std::int8_t retry_reconfiguration();
+    std::int8_t reconfiguration_status() const;
     std::size_t node_running_count(const std::string& name) const;
     std::int8_t feature_cleanup_status(const std::string& feature) const;
     std::size_t node_reference_count(const std::string& name) const;
@@ -90,6 +146,15 @@ public:
     // release 先停止本功能，只撤回自身申请，不停止其他功能的共享资源。
     // 与旧 add_node/connect/clear_nodes/整图启停接口禁止混用。
 private:
+    struct reconfiguration_state;
+    std::int8_t validate_reconfiguration(reconfiguration_state& state);
+    std::int8_t stop_reconfiguration_nodes();
+    std::int8_t set_reconfiguration_bindings(bool connected, bool restoring = false);
+    std::int8_t configure_input_ready_node(node& value, bool restoring);
+    std::int8_t restart_reconfiguration_nodes();
+    std::int8_t recover_reconfiguration();
+    std::int8_t invoke_configuration(const std::function<std::int8_t()>& callback);
+    void finish_reconfiguration();
     // 公开控制入口先抢占控制权，再锁状态；内部函数不重复获取控制锁。
     class control_lock {
     public:
@@ -125,7 +190,7 @@ private:
                               const std::string& feature = {});
     std::int8_t disconnect_inner(hal_node_port_out* out, hal_node_port_in* in);
     std::int8_t acquire_feature_node(const std::string& feature, const std::string& name,
-                                    const node_creator& create);
+                                    const node_result_creator& create);
     std::int8_t acquire_feature_connection(const std::string& feature,
                                           const std::string& upstream, std::uint32_t output,
                                           const std::string& downstream, std::uint32_t input);
@@ -138,6 +203,7 @@ private:
         hal_node_port_out* out;
         hal_node_port_in* in;
         std::set<std::string> users;
+        bool binding_active = true; // 仅重配时可与保留的逻辑边暂时分离。
     };
     struct resource_action {
         // restore 非空表示配置恢复；否则 name 非空为节点申请，其余为连接申请。
@@ -145,6 +211,7 @@ private:
         hal_node_port_out* out = nullptr;
         hal_node_port_in* in = nullptr;
         std::function<std::int8_t()> restore;
+        std::string configuration_key;
     };
     struct feature_resources {
         std::vector<resource_action> actions;
@@ -157,12 +224,24 @@ private:
         std::vector<node*> running_nodes;
         std::int8_t cleanup_status = CONTROL_OK;
     };
+    struct reconfiguration_state {
+        reconfiguration_plan plan;
+        std::set<std::string> features;
+        std::vector<node*> nodes; // 上游到下游。
+        std::vector<std::size_t> edges; // m_edges 在重配/恢复期间不能改变。
+        std::map<node*, std::set<std::string>> runners;
+        std::set<std::string> running_features;
+        std::vector<resource_action*> cleanup_actions;
+        std::size_t rollback_count = 0;
+        std::int8_t cleanup_status = CONTROL_WOULD_BLOCK;
+    };
     std::vector<node*> order() const;
     std::map<std::string, std::shared_ptr<node>> m_nodes;
     std::vector<edge> m_edges;
     std::map<std::string, std::set<std::string>> m_node_users;
     std::map<std::string, feature_resources> m_features;
     std::map<node*, std::set<std::string>> m_node_runners;
+    std::unique_ptr<reconfiguration_state> m_reconfiguration;
     // 非空期间只允许当前 resource_request 发起申请，阻止回调重入控制操作。
     std::string m_preparing_feature;
     std::thread::id m_preparing_thread;

@@ -1,10 +1,57 @@
 #include "sigma_308_linux_fb.h"
 #include "bsp/308g/linux_fb.h"
+#include "bsp/308g/screen_orientation.h"
+#include "bsp/308g/display_geometry.h"
 #include <utility>
 
 namespace hal_adaptor {
 
 sigma_308_linux_fb::sigma_308_linux_fb() : hal_linux_fb(1, 0) {}
+
+std::int32_t sigma_308_linux_fb::get_panel_size(hal::display_size& size) const
+{
+    bsp_308g::display_geometry geometry;
+    if (!bsp_308g::query_panel_geometry(geometry)) { return hal::CONTROL_INVALID_STATE; }
+    size = {geometry.width, geometry.height};
+    return hal::CONTROL_OK;
+}
+
+std::int32_t sigma_308_linux_fb::get_recommended_input_size(hal::display_size& size) const
+{
+    hal::display_rotation rotation;
+    auto status = get_rotation(rotation);
+    if (status != hal::CONTROL_OK) { return status; }
+    hal::display_size recommended;
+    status = get_panel_size(recommended);
+    if (status != hal::CONTROL_OK) { return status; }
+    if (rotation == hal::display_rotation::ROTATION_90 ||
+        rotation == hal::display_rotation::ROTATION_270) {
+        std::swap(recommended.width, recommended.height);
+    }
+    // 当前显示输入为 NV12，宽高必须为偶数；向下对齐避免超过显示区域。
+    constexpr std::uint32_t kNv12SizeAlignment = 2;
+    recommended.width -= recommended.width % kNv12SizeAlignment;
+    recommended.height -= recommended.height % kNv12SizeAlignment;
+    if (!recommended.width || !recommended.height) { return hal::CONTROL_INVALID_STATE; }
+    size = recommended;
+    return hal::CONTROL_OK;
+}
+
+std::int32_t sigma_308_linux_fb::get_rotation(hal::display_rotation& rotation) const
+{
+    bsp_308g::screen_orientation orientation;
+    const auto status = bsp_308g::query_screen_orientation(orientation);
+    if (status == bsp_308g::orientation_query_result::unsupported) {
+        return hal::CONTROL_UNSUPPORTED;
+    }
+    if (status != bsp_308g::orientation_query_result::ok) {
+        return hal::CONTROL_INVALID_STATE;
+    }
+    // 平台约定：竖屏为正常方向，横屏为顺时针 90 度；待板端核对安装方向。
+    rotation = orientation == bsp_308g::screen_orientation::portrait
+        ? hal::display_rotation::ROTATION_0 : hal::display_rotation::ROTATION_90;
+    return hal::CONTROL_OK;
+}
 
 sigma_308_linux_fb::~sigma_308_linux_fb()
 {

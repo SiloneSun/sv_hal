@@ -2,23 +2,31 @@
 #define HAL_NODE_FACTORY_H
 
 #include <memory>
-#include "hardware_type.h"
+#include "hal_node_identity.h"
 #include "hal_base_node.h"
 #include "hal_pipeline_backend.h"
 
 namespace hal {
 
+// 默认逻辑实例；不代表平台设备编号。
+constexpr node_id kDefaultNodeId = 0;
+
 // HAL 只声明创建能力，不选择芯片或持有具体平台类型。
 class node_factory {
 public:
     virtual ~node_factory();
-    virtual std::shared_ptr<node> create_hal_adaptor(HW_TYPE hw_type) = 0;
+    // 只查询实现是否支持该身份，不分配、不预留资源。
+    virtual std::int32_t query_node_support(HW_TYPE type, node_id id) const = 0;
+    // 创建入口统一再次校验支持情况；成功返回未初始化的新实例。
+    // 失败时 value 为空；资源冲突仍可在平台申请资源的 init 阶段返回。
+    node_creation_result create_hal_adaptor(HW_TYPE type, node_id id);
     // 默认不需要平台 backend；test/hisi 等工厂无需覆盖。
     virtual std::unique_ptr<pipeline_backend> create_pipeline_backend()
     { return nullptr; }
 
 protected:
     node_factory();
+    virtual node_creation_result create_node(HW_TYPE type, node_id id) = 0;
 };
 
 // 由构建时选中的适配层实现，每次调用创建独立工厂。

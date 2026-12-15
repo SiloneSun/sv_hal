@@ -18,6 +18,9 @@ public:
     std::int8_t deinit() override;
     std::int8_t start() override;
     std::int8_t stop() override;
+    std::int32_t get_rotation(hal::display_rotation& rotation) const override;
+    std::int32_t get_panel_size(hal::display_size& size) const override;
+    std::int32_t get_recommended_input_size(hal::display_size& size) const override;
     std::int8_t start_with(sigma_308_element_control&) override;
     std::int8_t stop_with(sigma_308_element_control&) override;
     bool get_input_endpoint(std::uint32_t index, bsp_308g::input_endpoint& endpoint) const override;

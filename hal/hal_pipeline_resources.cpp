@@ -1,9 +1,16 @@
 #include "hal_pipeline.h"
 #include <algorithm>
+#include <utility>
 
 namespace hal {
 
 std::int8_t pipeline::resource_request::configure(
+    const std::function<std::int8_t()>& apply, const std::function<std::int8_t()>& restore)
+{
+    return configure({}, apply, restore);
+}
+
+std::int8_t pipeline::resource_request::configure(std::string key,
     const std::function<std::int8_t()>& apply, const std::function<std::int8_t()>& restore)
 {
     std::lock_guard<std::mutex> lock(m_owner.m_state_mutex);
@@ -11,9 +18,14 @@ std::int8_t pipeline::resource_request::configure(
     if (m_in_request) { m_status = CONTROL_INVALID_STATE; return m_status; }
     if (m_status != CONTROL_OK) { return m_status; }
     if (!apply || !restore) { m_status = CONTROL_INVALID_ARGUMENT; return m_status; }
+    if (!key.empty()) {
+        for (const auto& action : m_owner.m_features.at(m_feature).actions) {
+            if (action.configuration_key == key) { m_status = CONTROL_INVALID_ARGUMENT; return m_status; }
+        }
+    }
     m_in_request = true;
     try {
-        m_owner.m_features.at(m_feature).actions.push_back({{}, nullptr, nullptr, restore});
+        m_owner.m_features.at(m_feature).actions.push_back({{}, nullptr, nullptr, restore, std::move(key)});
         std::int8_t status;
         { external_call unlocked(m_owner); status = apply(); }
         if (m_status == CONTROL_OK) { m_status = status; }
@@ -28,6 +40,34 @@ std::int8_t pipeline::resource_request::configure(
 
 std::int8_t pipeline::resource_request::acquire_node(const std::string& name,
                                                    const node_creator& create)
+{
+    // 旧的自定义软件节点接口仍可用；空回调也交由统一入口记录失败。
+    node_result_creator adapted;
+    if (create) {
+        adapted = [create] {
+            auto value = create();
+            return node_creation_result{value ? CONTROL_OK : CONTROL_UNSUPPORTED, value};
+        };
+    }
+    return acquire_named_node(name, adapted);
+}
+
+std::int8_t pipeline::resource_request::acquire_node(
+    HW_TYPE type, node_id id, const node_result_creator& create)
+{
+    return acquire_named_node(make_node_name(type, id), create);
+}
+
+std::int8_t pipeline::resource_request::connect(
+    HW_TYPE upstream, node_id upstream_id, std::uint32_t output,
+    HW_TYPE downstream, node_id downstream_id, std::uint32_t input)
+{
+    return connect(make_node_name(upstream, upstream_id), output,
+                   make_node_name(downstream, downstream_id), input);
+}
+
+std::int8_t pipeline::resource_request::acquire_named_node(const std::string& name,
+                                                         const node_result_creator& create)
 {
     std::lock_guard<std::mutex> lock(m_owner.m_state_mutex);
     if (m_owner.m_preparing_thread != std::this_thread::get_id()) { return CONTROL_INVALID_STATE; }
@@ -67,6 +107,7 @@ std::int8_t pipeline::prepare_feature(
 {
     control_lock lock(*this);
     if (!lock.owns_lock()) { return CONTROL_WOULD_BLOCK; }
+    if (m_reconfiguration) { return CONTROL_INVALID_STATE; }
     if (feature.empty() || !prepare) { return CONTROL_INVALID_ARGUMENT; }
     if (!m_initialized || m_running || !m_cleanup_order.empty() || !m_preparing_feature.empty() ||
         m_releasing_resources || m_controlling_features ||
@@ -103,7 +144,7 @@ std::int8_t pipeline::prepare_feature(
 }
 
 std::int8_t pipeline::acquire_feature_node(const std::string& feature, const std::string& name,
-                                          const node_creator& create)
+                                          const node_result_creator& create)
 {
     if (m_preparing_feature != feature || m_releasing_resources) { return CONTROL_INVALID_STATE; }
     if (name.empty() || !create) { return CONTROL_INVALID_ARGUMENT; }
@@ -118,9 +159,16 @@ std::int8_t pipeline::acquire_feature_node(const std::string& feature, const std
         return CONTROL_OK;
     }
 
-    std::shared_ptr<node> value;
-    { external_call unlocked(*this); value = create(); }
-    if (!value) { return CONTROL_UNSUPPORTED; }
+    node_creation_result created;
+    { external_call unlocked(*this); created = create(); }
+    if (created.status != CONTROL_OK) {
+        // 在外部调用区域释放错误结果携带的对象，避免析构重入状态锁。
+        const auto status = created.status;
+        { external_call unlocked(*this); created.value.reset(); }
+        return static_cast<std::int8_t>(status);
+    }
+    auto value = std::move(created.value);
+    if (!value) { return CONTROL_CREATION_FAILED; }
     // 创建回调必须返回未登记、未初始化的实例，不得接管其他 pipeline 的节点。
     pipeline* expected = nullptr;
     if (!value->m_pipeline.compare_exchange_strong(expected, this)) {
@@ -198,6 +246,7 @@ std::int8_t pipeline::release_feature(std::string feature)
 {
     control_lock lock(*this);
     if (!lock.owns_lock()) { return CONTROL_WOULD_BLOCK; }
+    if (m_reconfiguration) { return CONTROL_INVALID_STATE; }
     if (feature.empty()) { return CONTROL_INVALID_ARGUMENT; }
     if (m_running || !m_preparing_feature.empty() || !m_cleanup_order.empty() || m_releasing_resources ||
         m_controlling_features) {
@@ -346,6 +395,7 @@ std::int8_t pipeline::start_feature(std::string feature)
 {
     control_lock lock(*this);
     if (!lock.owns_lock()) { return CONTROL_WOULD_BLOCK; }
+    if (m_reconfiguration) { return CONTROL_INVALID_STATE; }
     if (!m_initialized || m_running || !m_cleanup_order.empty() || !m_preparing_feature.empty() ||
         m_releasing_resources || m_controlling_features) { return CONTROL_INVALID_STATE; }
     auto entry = m_features.find(feature);
@@ -403,6 +453,7 @@ std::int8_t pipeline::stop_feature(std::string feature)
 {
     control_lock lock(*this);
     if (!lock.owns_lock()) { return CONTROL_WOULD_BLOCK; }
+    if (m_reconfiguration) { return CONTROL_INVALID_STATE; }
     if (feature.empty()) { return CONTROL_INVALID_ARGUMENT; }
     if (m_running || !m_preparing_feature.empty() || !m_cleanup_order.empty() ||
         m_releasing_resources || m_controlling_features) { return CONTROL_INVALID_STATE; }

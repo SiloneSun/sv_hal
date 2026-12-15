@@ -38,6 +38,9 @@ protected:
 private:
     // 调用方持有 m_state_mutex；查询/选择不创建 VIF，也不改变硬件模式。
     std::int32_t query_selected_mode(hal::sensor_mode& mode) const;
+    std::int8_t init_inner();
+    std::int32_t reconfigure_mode(std::uint32_t index, std::uint32_t fps);
+    bool source_is_detached() const;
     // 由公开入口持锁；逻辑登记和实际 sv 绑定分别维护。
     std::int8_t start_inner(sigma_308_element_control* control);
     std::int8_t stop_inner(sigma_308_element_control* control);
@@ -53,6 +56,8 @@ private:
     std::uint32_t m_fps = 30;
     std::shared_ptr<sv::sv_vif> m_bsp;
     bool m_running = false;
+    // 换档和旧模式恢复均失败时拒绝使用，必须先显式 deinit 再 init。
+    bool m_mode_uncertain = false;
 };
 
 }

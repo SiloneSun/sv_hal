@@ -1,3 +1,4 @@
+#include "utils/logging.h"
 #include "preview_isp.h"
 #include <utility>
 
@@ -37,13 +38,13 @@ bool preview_isp::start()
                 try { thread_load_bin(); }
                 catch (...) {
                     m_loadbin_thread_started.store(false);
-                    LOGD("308G ISP: IQ loading failed with an exception");
+                    SV_LOG_ERROR("bsp.isp", "308G ISP: IQ loading failed with an exception");
                 }
                 return;
             });
         } catch (...) {
             m_loadbin_thread_started.store(false);
-            LOGD("308G ISP: failed to create IQ thread");
+            SV_LOG_ERROR("bsp.isp", "308G ISP: failed to create IQ thread");
             return false;
         }
     }

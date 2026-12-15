@@ -1,3 +1,4 @@
+#include "utils/logging.h"
 #include "venc.h"
 #include "sv_venc_h264.h"
 #include "sv_venc_h265.h"
@@ -19,7 +20,7 @@ public:
     ~controlled_venc() override
     {
         if (!release_channel()) {
-            LOGD("308G VENC: destructor cleanup failed, dev=%d chn=%d",
+            SV_LOG_ERROR("bsp.venc", "308G VENC: destructor cleanup failed, dev=%d chn=%d",
                  this->m_devid, this->m_chnid);
         }
     }
@@ -53,7 +54,7 @@ public:
             // 仅处理原 start 的 StartRecvPic 失败路径，不重复正常启停流程。
             const auto status = MI_VENC_CloseFd(this->m_devid, this->m_chnid);
             if (status != MI_SUCCESS) {
-                LOGD("308G VENC: failed-start CloseFd failed, status=%d", status);
+                SV_LOG_ERROR("bsp.venc", "308G VENC: failed-start CloseFd failed, status=%d", status);
                 return false;
             }
             this->m_fd = -1;
@@ -136,7 +137,7 @@ private:
             bitrate == settings.bitrate_bps && fps_den &&
             std::uint64_t(fps_num) == std::uint64_t(settings.fps) * fps_den &&
             (settings.codec == sv::subtype_jpeg || gop == settings.gop);
-        if (!matches) { LOGD("308G VENC: SDK channel configuration differs from requested values"); }
+        if (!matches) { SV_LOG_DEBUG("bsp.venc", "308G VENC: SDK channel configuration differs from requested values"); }
         return matches;
     }
 
