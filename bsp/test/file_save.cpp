@@ -3,7 +3,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
-#include <iostream>
+#include "utils/logging.h"
 #include <unistd.h>
 namespace test_bsp {
 file_save::~file_save() { stop(); }
@@ -36,7 +36,7 @@ int file_save::start()
     m_fd=::open(m_path.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0666);
     if (m_fd<0) {
         m_stats.faulted=true;
-        std::cerr << "[file_save] open " << m_path << ": " << std::strerror(errno) << '\n';
+        SV_LOG_ERROR("bsp.test.file", "open %s: %s", m_path.c_str(), std::strerror(errno));
         return -6;
     }
     m_accepting=true;
@@ -80,8 +80,8 @@ void file_save::consume()
             if (error) {
                 ++m_stats.failed;
                 if (!m_stats.faulted) {
-                    std::cerr << "[file_save] write " << m_path << ": " << std::strerror(error)
-                              << "; pipeline remains running, failed frames are discarded\n";
+                    SV_LOG_ERROR("bsp.test.file", "write %s: %s; pipeline remains running, failed frames are discarded",
+                                 m_path.c_str(), std::strerror(error));
                 }
                 m_stats.faulted=true;
             } else { ++m_stats.written; }
@@ -98,7 +98,7 @@ int file_save::stop()
     if (m_fd!=-1) {
         if (::close(m_fd)!=0) {
             m_stats.faulted=true;
-            std::cerr << "[file_save] close " << m_path << ": " << std::strerror(errno) << '\n';
+            SV_LOG_ERROR("bsp.test.file", "close %s: %s", m_path.c_str(), std::strerror(errno));
         }
         m_fd=-1;
     }

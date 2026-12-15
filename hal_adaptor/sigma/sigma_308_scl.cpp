@@ -1,3 +1,4 @@
+#include "utils/logging.h"
 #include "sigma_308_scl.h"
 #include "sigma_308_element_control.h"
 #include "bsp/308g/nv12_pull.h"
@@ -100,7 +101,7 @@ sigma_308_scl::~sigma_308_scl()
     for (const auto& item : m_pulls) { item.second->disconnect_inport(0); }
     m_pulls.clear();
     if (const auto upstream = m_prepared_input.lock()) {
-        if (!release_input(0, upstream)) { LOGD("308G SCL: input cleanup failed during destruction"); }
+        if (!release_input(0, upstream)) { SV_LOG_ERROR("adaptor.scl", "308G SCL: input cleanup failed during destruction"); }
     }
     m_bsp.reset();
     m_resource.reset();
@@ -115,7 +116,7 @@ std::int8_t sigma_308_scl::init()
     const auto instance = m_id == kRealtimeSclId ?
         bsp_308g::scl_instance_id::realtime : bsp_308g::scl_instance_id::rdma;
     if (!bsp_308g::scl_instance::acquire(instance, resource, occupied)) {
-        LOGD("308G SCL[%u]: resource acquisition failed, occupied=%d", m_id, occupied);
+        SV_LOG_ERROR("adaptor.scl", "308G SCL[%u]: resource acquisition failed, occupied=%d", m_id, occupied);
         return occupied ? hal::CONTROL_RESOURCE_BUSY : hal::CONTROL_CREATION_FAILED;
     }
     auto scl = resource->element();
@@ -200,7 +201,7 @@ std::int8_t sigma_308_scl::bind_input()
     bsp_308g::input_endpoint target;
     if (!get_input_endpoint(0, target)) { return hal::CONTROL_INVALID_STATE; }
     if (!upstream->connect_next(input, target.bind_type)) {
-        LOGD("308G SCL[%u]: failed to bind prepared ISP input", m_id);
+        SV_LOG_ERROR("adaptor.scl", "308G SCL[%u]: failed to bind prepared ISP input", m_id);
         return hal::CONTROL_INVALID_STATE;
     }
     return hal::CONTROL_OK;
@@ -235,7 +236,7 @@ std::int8_t sigma_308_scl::start_pulls()
 {
     for (const auto& item : m_pulls) {
         if (!item.second->start_capture()) {
-            LOGD("308G SCL: failed to start pull for output[%u]", item.first);
+            SV_LOG_ERROR("adaptor.scl", "308G SCL: failed to start pull for output[%u]", item.first);
             return hal::CONTROL_INVALID_STATE;
         }
     }

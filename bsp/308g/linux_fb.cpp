@@ -1,3 +1,4 @@
+#include "utils/logging.h"
 #include "linux_fb.h"
 #include "rgb_utils.h"
 // 显示设备及 BGR666 约定参考 sv_stream_demo/camera/fb/sv_linux_fb.cpp。
@@ -41,25 +42,25 @@ bool linux_fb::init()
     if (m_fd >= 0) { return false; }
     m_fd = ::open(m_path.c_str(), O_RDWR | O_CLOEXEC);
     if (m_fd < 0) {
-        LOGD("308G fb: open '%s' failed: %s", m_path.c_str(), std::strerror(errno));
+        SV_LOG_ERROR("bsp.fb", "308G fb: open '%s' failed: %s", m_path.c_str(), std::strerror(errno));
         return false;
     }
     if (::ioctl(m_fd, FBIOGET_FSCREENINFO, &m_fixed) < 0 ||
         ::ioctl(m_fd, FBIOGET_VSCREENINFO, &m_variable) < 0 ||
         !geometry_valid(m_variable)) {
-        LOGD("308G fb: failed to query supported 24-bit framebuffer geometry");
+        SV_LOG_ERROR("bsp.fb", "308G fb: failed to query supported 24-bit framebuffer geometry");
         deinit();
         return false;
     }
     void* mapping = ::mmap(nullptr, m_fixed.smem_len, PROT_READ | PROT_WRITE,
                            MAP_SHARED, m_fd, 0);
     if (mapping == MAP_FAILED) {
-        LOGD("308G fb: mmap failed: %s", std::strerror(errno));
+        SV_LOG_ERROR("bsp.fb", "308G fb: mmap failed: %s", std::strerror(errno));
         deinit();
         return false;
     }
     m_mapping = static_cast<std::uint8_t*>(mapping);
-    LOGD("308G fb: %ux%u, virtual=%ux%u, stride=%u", m_variable.xres,
+    SV_LOG_INFO("bsp.fb", "308G fb: %ux%u, virtual=%ux%u, stride=%u", m_variable.xres,
          m_variable.yres, m_variable.xres_virtual, m_variable.yres_virtual, m_fixed.line_length);
     return true;
 }
@@ -118,7 +119,7 @@ bool linux_fb::start()
         m_recovery_armed = m_first_received_pending || m_first_submitted_pending;
         m_first_received_pending = false;
         m_first_submitted_pending = false;
-        LOGD("308G fb: failed to create display thread");
+        SV_LOG_ERROR("bsp.fb", "308G fb: failed to create display thread");
         return false;
     }
     return sv::sv_element::start();
@@ -178,7 +179,7 @@ void linux_fb::display_loop()
             recovery_id = m_recovery_id;
         }
         try {
-            if (!display(buffer)) { LOGD("308G fb: frame display failed"); }
+            if (!display(buffer)) { SV_LOG_ERROR("bsp.fb", "308G fb: frame display failed"); }
             else {
                 std::lock_guard<std::mutex> lock(m_queue_mutex);
                 if (m_accepting && m_first_submitted_pending && recovery_id == m_recovery_id) {
@@ -186,7 +187,7 @@ void linux_fb::display_loop()
                     m_first_submitted_pending = false;
                 }
             }
-        } catch (...) { LOGD("308G fb: frame conversion failed"); }
+        } catch (...) { SV_LOG_ERROR("bsp.fb", "308G fb: frame conversion failed"); }
     }
     return;
 }
@@ -198,7 +199,7 @@ void linux_fb::log_recovery_frame(const char* stage) const
     const auto now = std::chrono::steady_clock::now();
     const auto monotonic_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_recovery_begin).count();
-    LOGD("308G fb: recovery=%llu stage=%s mono_ms=%lld since_fb_stop_ms=%lld size=%ux%u",
+    SV_LOG_INFO("bsp.fb", "308G fb: recovery=%llu stage=%s mono_ms=%lld since_fb_stop_ms=%lld size=%ux%u",
          static_cast<unsigned long long>(m_recovery_id), stage, static_cast<long long>(monotonic_ms),
          static_cast<long long>(elapsed_ms), m_width, m_height);
     return;

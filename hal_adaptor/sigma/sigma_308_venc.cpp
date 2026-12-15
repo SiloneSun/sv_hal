@@ -1,3 +1,4 @@
+#include "utils/logging.h"
 #include "sigma_308_venc.h"
 #include "bsp/308g/venc.h"
 #include "bsp/308g/venc_profiles.h"
@@ -52,7 +53,7 @@ std::int32_t sigma_308_venc::get_supported_profiles(std::vector<hal::venc_profil
 
 sigma_308_venc::~sigma_308_venc()
 {
-    if (stop() != 0) { LOGD("308G VENC: destructor stop failed"); }
+    if (stop() != 0) { SV_LOG_ERROR("adaptor.venc", "308G VENC: destructor stop failed"); }
     m_bsp.reset();
 }
 

@@ -1,3 +1,4 @@
+#include "utils/logging.h"
 #include "sigma_308_sensor.h"
 #include "sigma_308_element_control.h"
 #include "bsp/308g/sensor_modes.h"
@@ -97,12 +98,12 @@ std::int32_t sigma_308_sensor::reconfigure_mode(std::uint32_t index, std::uint32
     m_mode_uncertain = true;
     bool changed = false;
     try { changed = bsp_308g::configure_stopped_vif(m_bsp, 0, *target); }
-    catch (...) { LOGD("308G sensor: exception while applying requested mode"); }
+    catch (...) { SV_LOG_ERROR("adaptor.sensor", "308G sensor: exception while applying requested mode"); }
     if (changed) {
         m_resolution_index = index;
         m_fps = fps;
         m_mode_uncertain = false;
-        LOGD("308G sensor: mode changed in place, index=%u, %ux%u, fps=%u", index,
+        SV_LOG_INFO("adaptor.sensor", "308G sensor: mode changed in place, index=%u, %ux%u, fps=%u", index,
              target->width, target->height, fps);
         return hal::CONTROL_OK;
     }
@@ -111,9 +112,10 @@ std::int32_t sigma_308_sensor::reconfigure_mode(std::uint32_t index, std::uint32
     m_bsp.reset();
     std::int8_t restored = hal::CONTROL_INVALID_STATE;
     try { restored = init_inner(); }
-    catch (...) { LOGD("308G sensor: exception while restoring previous mode"); }
+    catch (...) { SV_LOG_ERROR("adaptor.sensor", "308G sensor: exception while restoring previous mode"); }
     m_mode_uncertain = restored != hal::CONTROL_OK;
-    LOGD("308G sensor: in-place mode change failed, old mode rebuilt, status=%d", restored);
+    SV_LOG_AT(restored == 0 ? sv_log::level::warn : sv_log::level::error, "adaptor.sensor",
+              "308G sensor: in-place mode change failed; old-mode rebuild status=%d", restored);
     return hal::CONTROL_INVALID_STATE;
 }
 
@@ -140,23 +142,23 @@ std::int8_t sigma_308_sensor::init_inner()
     auto vif = sv::sv_vif::get_instance("hal308_vif", {0}, 0, true,
                                          static_cast<int>(m_resolution_index));
     if (!vif) {
-        LOGD("308G sensor: failed to create VIF");
+        SV_LOG_ERROR("adaptor.sensor", "308G sensor: failed to create VIF");
         return hal::CONTROL_INVALID_STATE;
     }
     if (!vif->set_fps(static_cast<int>(m_fps))) {
-        LOGD("308G sensor: failed to set fps=%u", m_fps);
+        SV_LOG_ERROR("adaptor.sensor", "308G sensor: failed to set fps=%u", m_fps);
         return hal::CONTROL_INVALID_STATE;
     }
     auto port = vif->get_outport(0);
     if (!port || !port->set_depth(0, 3)) {
-        LOGD("308G sensor: failed to configure VIF output depth");
+        SV_LOG_ERROR("adaptor.sensor", "308G sensor: failed to configure VIF output depth");
         return hal::CONTROL_INVALID_STATE;
     }
     const auto media = port->get_mediainfo();
     const auto& modes = vif->get_resolution_list();
     if (vif->get_cur_resolution_idx() != static_cast<int>(m_resolution_index) ||
         m_resolution_index >= modes.size()) {
-        LOGD("308G sensor: VIF mode index does not match selected mode");
+        SV_LOG_ERROR("adaptor.sensor", "308G sensor: VIF mode index does not match selected mode");
         return hal::CONTROL_INVALID_STATE;
     }
     const auto& mode = modes[m_resolution_index];
@@ -167,16 +169,16 @@ std::int8_t sigma_308_sensor::init_inner()
         !media || media->v.rc.w != mode.stCropRect.u16Width ||
         media->v.rc.h != mode.stCropRect.u16Height ||
         port->get_fps() != static_cast<int>(m_fps)) {
-        LOGD("308G sensor: Sensor mode or VIF metadata mismatch");
+        SV_LOG_ERROR("adaptor.sensor", "308G sensor: Sensor mode or VIF metadata mismatch");
         return hal::CONTROL_INVALID_STATE;
     }
     if (!bsp_308g::sensor_mode_matches(0, {m_resolution_index, selected.width, selected.height, m_fps}) ||
         port->get_enable() || port->is_connected()) {
-        LOGD("308G sensor: actual mode/fps mismatch or new VIF output is not idle");
+        SV_LOG_ERROR("adaptor.sensor", "308G sensor: actual mode/fps mismatch or new VIF output is not idle");
         return hal::CONTROL_INVALID_STATE;
     }
     m_bsp = std::move(vif);
-    LOGD("308G sensor: selected mode=%u, %ux%u, fps=%u", m_resolution_index,
+    SV_LOG_INFO("adaptor.sensor", "308G sensor: selected mode=%u, %ux%u, fps=%u", m_resolution_index,
          selected.width, selected.height, m_fps);
     return hal::CONTROL_OK;
 }
@@ -274,7 +276,7 @@ std::int8_t sigma_308_sensor::stop_inner(sigma_308_element_control* control)
     if (!m_running) { return hal::CONTROL_OK; }
     const auto monotonic_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    LOGD("308G sensor: stop_begin mono_ms=%lld mode=%u fps=%u",
+    SV_LOG_INFO("adaptor.sensor", "308G sensor: stop_begin mono_ms=%lld mode=%u fps=%u",
          static_cast<long long>(monotonic_ms), m_resolution_index, m_fps);
     if (control) { control->stop_one(m_bsp); }
     else { sigma_308_stop_element(m_bsp); }
@@ -305,7 +307,7 @@ std::int32_t sigma_308_sensor::get_output_media_info(std::uint32_t index, hal::m
     if (!media || media->v.rc.w <= 0 || media->v.rc.h <= 0 || port->get_fps() <= 0) {
         return hal::CONTROL_INVALID_STATE;
     }
-    LOGD("308G sensor: output[%u] media info: %dx%d, format=UNKNOWN (Bayer RAW), fps=%d/1",
+    SV_LOG_DEBUG("adaptor.sensor", "308G sensor: output[%u] media info: %dx%d, format=UNKNOWN (Bayer RAW), fps=%d/1",
          index, media->v.rc.w, media->v.rc.h, port->get_fps());
 
     // 当前 HAL 枚举只有 I420，不能把 VIF 的 Bayer RAW 错报为 I420。

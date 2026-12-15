@@ -1,5 +1,4 @@
 #include "isp.h"
-#include "utils/log.h"
 
 namespace test_bsp {
 
@@ -49,7 +48,7 @@ bool isp::data_callback(const frame& value)
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_running || !value.buffer) { return false; }
     // 传递原帧及其共享缓冲引用，不复制像素；不在 ISP 中保留该帧。
-    // LOGD("ISP: %p\n", static_cast<const void*>(value.buffer.get()));
+    // 可在需要时通过SV_LOG_DEBUG记录收到的测试图像。
     dispatch_frame(value);
     return true;
 }

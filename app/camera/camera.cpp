@@ -2,7 +2,8 @@
 #include "hal/hal_node_factory.h"
 #include "hal/hal_pipeline.h"
 #include "hal/hal_linux_fb.h"
-#include "utils/log.h"
+#include "utils/logging.h"
+#include "utils/reconfiguration_timing.h"
 #include "sensor_mode_selection.h"
 #include "recording_selection.h"
 #include "hal/hal_scl.h"
@@ -38,7 +39,7 @@ camera::~camera()
 {
     // 正常路径显式调用 deinit，以便调用方处理错误；析构只尽力回收。
     if (deinit() != 0) {
-        LOGD("Camera destructor: cleanup failed");
+        SV_LOG_ERROR("camera", "Camera destructor: cleanup failed");
     }
 }
 
@@ -90,12 +91,12 @@ int camera::preparePreview()
     if (status != 0) {
         // prepare 内部已经撤回本次操作；只反馈仍待重试的清理错误，不整图清理。
         const int cleanup = m_pipeline->feature_cleanup_status("preview");
-        LOGD("Camera preparation failed, status=%d, cleanup=%d", status, cleanup);
+        SV_LOG_ERROR("camera", "Camera preparation failed, status=%d, cleanup=%d", status, cleanup);
         return status;
     }
     m_preview_prepared = true;
     resetDisplayRotationQuery();
-    LOGD("Camera: Sensor -> ISP -> SCL -> fb prepared (not streaming)");
+    SV_LOG_INFO("camera", "Camera: Sensor -> ISP -> SCL -> fb prepared (not streaming)");
     return hal::CONTROL_OK;
 }
 
@@ -120,10 +121,10 @@ hal::node_creation_result camera::createCameraSensor(const hal::sensor_mode& tar
     if (status == 0) { status = select_sensor_mode(modes, target, selected); }
     if (status == 0) { status = sensor->set_mode(selected); }
     if (status != 0) {
-        LOGD("Camera: Sensor mode selection failed, status=%d", status);
+        SV_LOG_ERROR("camera", "Camera: Sensor mode selection failed, status=%d", status);
         return {status, nullptr};
     }
-    LOGD("Camera: Sensor mode selected %ux%u, fps=%u/%u",
+    SV_LOG_INFO("camera", "Camera: Sensor mode selected %ux%u, fps=%u/%u",
          selected.width, selected.height, selected.fps_num, selected.fps_den);
     return {hal::CONTROL_OK, sensor};
 }
@@ -212,7 +213,7 @@ int camera::pollDisplayRotation()
     const auto status = display->get_rotation(rotation);
     if (status != hal::CONTROL_OK) {
         if (status != m_display_rotation_query_status) {
-            LOGD("Camera: display rotation query status=%d", status);
+            SV_LOG_WARN("camera", "Camera: display rotation query status=%d", status);
         }
         m_display_rotation_query_status = status;
         if (status == hal::CONTROL_UNSUPPORTED) { m_display_rotation_unsupported = true; }
@@ -220,13 +221,13 @@ int camera::pollDisplayRotation()
         return status;
     }
     if (m_display_rotation_query_status != hal::CONTROL_OK) {
-        LOGD("Camera: display rotation query recovered");
+        SV_LOG_INFO("camera", "Camera: display rotation query recovered");
     }
     m_display_rotation_query_status = hal::CONTROL_OK;
     if (!m_display_rotation_known) {
-        LOGD("Camera: initial display rotation=%u degrees", static_cast<unsigned>(rotation));
+        SV_LOG_INFO("camera", "Camera: initial display rotation=%u degrees", static_cast<unsigned>(rotation));
     } else if (rotation != m_display_rotation) {
-        LOGD("Camera: display rotation changed %u -> %u degrees",
+        SV_LOG_INFO("camera", "Camera: display rotation changed %u -> %u degrees",
              static_cast<unsigned>(m_display_rotation), static_cast<unsigned>(rotation));
     }
     m_display_rotation = rotation;
@@ -329,7 +330,8 @@ std::int8_t camera::configurePreviewSource(const std::shared_ptr<hal::hal_sensor
     // 此时所有连接已经解除、IQ线程已停止；保留ISP通道与已加载的IQ。
     // 输入规格通过重新绑定刷新，平台相关校正在实际输入连接完成后执行。
     if (!isp) { return hal::CONTROL_INVALID_STATE; }
-    return static_cast<std::int8_t>(sensor->set_mode(mode));
+    sv_utils::reconfiguration_timing timing("sensor_set_mode");
+    return static_cast<std::int8_t>(timing.finish(sensor->set_mode(mode)));
 }
 
 std::int8_t camera::applyPreviewOutput(const std::shared_ptr<hal::hal_scl>& scl,
@@ -400,10 +402,10 @@ int camera::reconfigurePreview(const hal::scl_output_config& config, const hal::
     if (status == hal::CONTROL_OK) {
         m_preview_output = config;
         if (m_recording_prepared) { m_recording_config = next_recording; }
-        LOGD("Camera: preview resized to %ux%u (nodes retained)", config.width, config.height);
+        SV_LOG_INFO("camera", "Camera: preview resized to %ux%u (nodes retained)", config.width, config.height);
     } else if (status != hal::CONTROL_WOULD_BLOCK && status != hal::CONTROL_RESOURCE_BUSY) {
         m_preview_reconfiguration_error = status;
-        LOGD("Camera: preview reconfiguration failed, status=%d, recovery=%d; automatic resizing suspended",
+        SV_LOG_ERROR("camera", "Camera: preview reconfiguration failed, status=%d, recovery=%d; automatic resizing suspended",
              status, m_pipeline->reconfiguration_status());
     }
     return status;
@@ -412,11 +414,23 @@ int camera::reconfigurePreview(const hal::scl_output_config& config, const hal::
 std::int8_t camera::reconfigureRecordingEncoder(const std::shared_ptr<hal::hal_venc>& encoder,
                                                 const hal::venc_config& config)
 {
-    auto status = encoder->deinit();
-    if (status != hal::CONTROL_OK) { return status; }
-    const auto configured = encoder->set_config(config);
-    if (configured != hal::CONTROL_OK) { return static_cast<std::int8_t>(configured); }
-    return encoder->init();
+    sv_utils::reconfiguration_timing timing("recording_encoder_total");
+    std::int8_t status;
+    {
+        sv_utils::reconfiguration_timing stage("recording_encoder_deinit");
+        status = static_cast<std::int8_t>(stage.finish(encoder->deinit()));
+    }
+    if (status != hal::CONTROL_OK) { return static_cast<std::int8_t>(timing.finish(status)); }
+    {
+        sv_utils::reconfiguration_timing stage("recording_encoder_set_config");
+        status = static_cast<std::int8_t>(stage.finish(encoder->set_config(config)));
+    }
+    if (status != hal::CONTROL_OK) { return static_cast<std::int8_t>(timing.finish(status)); }
+    {
+        sv_utils::reconfiguration_timing stage("recording_encoder_init");
+        status = static_cast<std::int8_t>(stage.finish(encoder->init()));
+    }
+    return static_cast<std::int8_t>(timing.finish(status));
 }
 
 std::int8_t camera::applyRecordingSclOutput(const std::shared_ptr<hal::hal_scl>& scl,
@@ -580,7 +594,7 @@ int camera::prepareRecording(const recording_config& config)
         [this](hal::pipeline::resource_request& request) { return prepareRecordingResources(request); });
     if (status != 0) {
         const int cleanup = m_pipeline->feature_cleanup_status("recording");
-        LOGD("Camera recording prepare failed, status=%d, cleanup=%d", status, cleanup);
+        SV_LOG_ERROR("camera", "Camera recording prepare failed, status=%d, cleanup=%d", status, cleanup);
         return status;
     }
     m_recording_prepared = true;
@@ -615,7 +629,7 @@ int camera::prepareRecording(const recording_request& request)
     const int coordinated = prepareRecordingSource(request, target);
     if (coordinated != hal::CONTROL_OK) {
         const int restored = restoreRecordingPreparation();
-        if (restored != hal::CONTROL_OK) { LOGD("Camera: preparation source recovery=%d", restored); }
+        if (restored != hal::CONTROL_OK) { SV_LOG_ERROR("camera", "Camera: preparation source recovery=%d", restored); }
         return coordinated;
     }
     const auto previous = m_recording_config;
@@ -627,13 +641,13 @@ int camera::prepareRecording(const recording_request& request)
             });
     } catch (...) {
         // pipeline 已尝试撤回本次申请；沿用同一失败路径恢复 camera 配置和源快照。
-        LOGD("Camera: exception during recording preparation");
+        SV_LOG_ERROR("camera", "Camera: exception during recording preparation");
     }
     if (status != 0) {
         m_recording_config = previous;
         const int restored = restoreRecordingPreparation();
-        if (restored != hal::CONTROL_OK) { LOGD("Camera: preparation source recovery=%d", restored); }
-        LOGD("Camera recording selection/prepare failed, status=%d, cleanup=%d", status,
+        if (restored != hal::CONTROL_OK) { SV_LOG_ERROR("camera", "Camera: preparation source recovery=%d", restored); }
+        SV_LOG_ERROR("camera", "Camera recording selection/prepare failed, status=%d, cleanup=%d", status,
              m_pipeline->feature_cleanup_status("recording"));
         return status;
     }
@@ -817,7 +831,7 @@ hal::node_creation_result camera::createRecordingEncoder()
         status = encoder->set_config(config);
     }
     if (status != 0) {
-        LOGD("Camera: encoder configuration failed, status=%d", status);
+        SV_LOG_ERROR("camera", "Camera: encoder configuration failed, status=%d", status);
         return {status, nullptr};
     }
     return {hal::CONTROL_OK, encoder};
@@ -896,7 +910,7 @@ std::int8_t camera::restoreSclOutputPortConfig(const std::shared_ptr<hal::hal_sc
             hal::CONTROL_OK : hal::CONTROL_UNSUPPORTED;
     }
     const auto status = scl->set_output_config(port, config);
-    if (status != 0) { LOGD("Camera: restore SCL output[%u] failed, status=%d", port, status); }
+    if (status != 0) { SV_LOG_ERROR("camera", "Camera: restore SCL output[%u] failed, status=%d", port, status); }
     return static_cast<std::int8_t>(status);
 }
 
@@ -1029,7 +1043,7 @@ int camera::startRecording()
         return status;
     }
     m_recording_running = true;
-    LOGD("Camera recording started: %s", path.c_str());
+    SV_LOG_INFO("camera", "Camera recording started: %s", path.c_str());
     return hal::CONTROL_OK;
 }
 

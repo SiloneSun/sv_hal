@@ -749,3 +749,43 @@
 - 所有FB trace字段由队列mutex保护，stop清本次首帧标志，不把排空旧队列算成恢复；显示线程取出帧时保存恢复编号，提交后再核对编号和接收状态。start线程创建失败保留恢复编号和起点供重试。生命周期仍要求外部串行控制，不能把这把队列锁描述为任意并发init/deinit安全保证。
 - first_submitted仅表示提交完成，不代表面板已扫描显示完毕，也不保证该帧已满足AE/AWB收敛条件。串口打印本身会带来少量测量开销；本轮不改变队列、图像转换、停流/恢复顺序、IQ或丢帧策略。
 - 修改 bsp/308g/linux_fb.h/.cpp、hal_adaptor/sigma/sigma_308_sensor.cpp 及本规则；两轮只读静态审查、git diff --check，未编译、未执行测试、未上板。后续用户Docker编译并采集横竖切换的stop_begin/stopped/first_received/first_submitted，以实际日志量化恢复耗时。main及用户屏蔽的录像启动未修改。
+
+
+### 23.16 重配分阶段毫秒计时（2026-12-15）
+
+- 用户根据首帧日志要求继续细分耗时。新增 utils/reconfiguration_timing.h，使用 steady_clock 输出 phase、begin/end、mono_ms、elapsed_ms、completed 和 status；与 FB 首帧日志可按单调时间关联。正常错误返回仍记录实际结果；异常离开作用域时 completed=0，此时 status 不可视为成功。
+- pipeline 记录实际重配总计、停节点、解绑、重连（包含输入就绪配置）、恢复启动和失败回退。camera 记录 Sensor set_mode、录像编码器整体及 deinit/set_config/init 三阶段；ISP 记录保留通道后的输入校正整体和 recalibrate_shading。恢复旧配置复用同样计时，结合 rollback 的 begin/end 判断，不将回退误算成正常成功重配。
+- 这些阶段存在嵌套：恢复启动包含真实硬件绑定和 ISP 校正，不能把全部 elapsed_ms 直接相加。pipeline_total 从校验通过后算起，失败时包含自动回退；并非屏幕冻结时间，实际首帧仍结合 FB first_received/first_submitted 判断。日志打印自身也会增加控制路径耗时。
+- 不调整停启、绑定、IQ、队列或录像策略，不修改 main 中屏蔽的录像启动代码，不修改原 sv_element。修改 app/camera/camera.cpp、hal/hal_pipeline_reconfiguration.cpp、hal_adaptor/sigma/sigma_308_isp.cpp，新增 utils/reconfiguration_timing.h，并更新本规则；仅静态检查与 git diff --check，未编译、未执行测试、未上板。
+
+
+### 24. 独立日志系统：已确认配置与依赖准备（2026-12-15）
+
+- 用户确认 sv_hal 基于 spdlog 设计独立日志系统；日志保存在 `/userdata/log`，最多三个文件（包括当前文件），每个文件上限按 1 MiB（1,048,576 字节）设计。使用 spdlog 轮换时对应两个历史文件和一个当前文件，不能将 max_files=3 误认为总共三个文件。严格大小上限还须在日志封装中限制单条格式化后记录长度，当前尚未实现。
+- 用户要求在 sv_hal 内保存 spdlog 副本。本轮将官方 v1.12.0 完整 include 目录、spdlog LICENSE 和内置 fmt 许可证保存到 third_party/spdlog；上游头文件未经修改，来源和归档 SHA-256 记录于 README.sv_hal.md。后续日志模块使用该本地依赖，接入时核对同进程 spdlog/fmt 版本、编译选项及符号兼容性。
+- 当前仅完成依赖准备，尚未接入构建、实现独立日志系统或替换现有日志，不将存储限制描述为已生效。异步队列、溢出策略、存储失败处理、级别和生命周期等细节仍需逐项敲定。
+
+
+### 24.1 独立日志模块第一步：接口、异步输出和构建接入（2026-12-15）
+
+- 用户确认默认策略：1024条有界队列，满时覆盖最旧记录并统计；单条最多4KiB，超长标记截断；文件默认info、串口默认off且级别可调整；后台写入失败保留错误状态，不在业务线程同步重试；正常退出排空队列。按小步先实现模块，再接入main/迁移日志，最后做平台验证，不同时替换整个公共库日志系统。
+- 实现步骤及文件：先新增tests/logging_test.cpp行为用例，再新增utils/logging.h/.cpp，最后接入CMakeLists.txt及上级hal_demo2.mk并做静态审查。依全局规则未编译或执行测试，未完成运行意义的测试先失败再通过验证。未新增独立总结文档，已确认约束和本步范围统一记录于本文。
+- 对外接口位于sv_log命名空间，提供initialize、enabled、set_levels、write、get_statistics、shutdown；SV_LOG_TRACE/DEBUG/INFO/WARN/ERROR/CRITICAL使用printf格式和模块名。宏在禁用级别时不计算参数，公共头不暴露spdlog。源码位置、毫秒时间、生产线程id和模块名在生产线程组成完整记录后复制到异步队列，避免source_loc临时字符串悬空。格式化及队列操作仍有分配和锁开销，不承诺硬实时或零等待，不允许从信号处理函数调用。
+- 完整记录含前缀、截断标记和换行限制为4096字节；超过后截断并计数。固定单文件1,048,576字节，max_files=2，产生sv_hal.log、sv_hal.1.log、sv_hal.2.log。重新初始化追加当前文件，下一条超限时轮换。初始化拒绝已有受管文件不是普通文件或超过上限的情况，避免静默删除旧日志；仅管理这三个约定名称，不删除目录中的其他文件。按一进程一套文件使用，不支持多个进程同时写同一套轮换文件。
+- 独立持有async_logger和一个工作线程的thread_pool，使用overrun_oldest；不调用全局set_default_logger/init_thread_pool/shutdown。ring预分配1024项，每项消息另有动态存储，接近满队列且消息接近4KiB时仅正文副本约4MiB，另有队列和线程等开销；不是固定1024字节或零分配实现。
+- 后台每条记录写入后fflush，不额外向队列发送flush项，因此overwritten_records对应日志记录。fflush不等同fsync，不保证断电持久性。慢文件或开启的慢串口可占用后台线程并导致覆盖；业务写入不等待队列空位。文件/串口输出出错后停用对应输出，保存errors/last_error，不递归打印、不回退串口；重新initialize前须shutdown。默认off的串口不执行fflush(stdout)，避免间接刷新其他模块同步日志。
+- 生命周期控制与短时状态锁分开。shutdown等待在途日志入队后移出服务，后续写入忽略，再在不持状态锁时排空队列并join后台线程，最后刷新并保存统计。shutdown返回output_error表示本次会话曾出错；重复shutdown返回ok但仍可查询旧统计，不把二次返回ok视作历史日志完整。正常停止仍可能等待慢IO，调用方应先结束业务线程；崩溃/SIGKILL不保证排空。生产接口不会自动接管sv_element或SDK日志。
+- CMake独立sv_hal_logging静态目标链接本地header-only spdlog，SDK由既有utils扫描编译logging.cpp并将本地spdlog include放在公共路径之前。未更改上游源码、main.cpp、utils/log.h或现有日志调用；本步构建已准备，但板端原日志尚不会自动进入新文件。第三方README同步当前接入状态。
+- logging_test覆盖级别过滤/禁用参数不求值、退出排空、重启追加、并发生产及关闭竞争/关闭后拒绝写入、超长记录、三文件轮换、初始化失败重试、运行中存储失败、串口写入失败不影响文件、慢串口下队列覆盖；使用临时目录和真实spdlog/文件系统，满队列用受控管道阻塞后台输出。测试尚未编译/执行，Docker和板端验证仍由用户进行，不把静态审查描述为运行通过。
+
+- 首轮静态审查发现上游stdout_sink在Linux忽略fwrite/fflush返回值，不能靠外层异常捕获识别串口写失败；本地实现checked_stdout_sink检查返回值，再由guarded_sink统一停用和保存错误，未修改第三方源文件。增加/dev/full模拟console写失败用例，仍未执行。
+
+
+### 24.2 应用生命周期接入及本地日志迁移（2026-12-15）
+
+- 用户确认继续第二步。main在创建日志线程前安装仅置位的SIGINT/SIGTERM处理函数，然后initialize日志。原camera准备/运行/清理放入具名run_camera_application，factory和camera析构完成或尝试完成后才shutdown日志；捕获业务异常并记录critical。日志初始化/运行失败不主动中断相机，结束后用进程退出状态反馈；不回退串口，保留get_statistics查询接口。原有硬件清理失败边界未被日志接入消除。
+- 默认文件info、串口off；camera模式变化、源停流起点及FB恢复首帧保留info，重配详细计时成功为debug，错误/异常退出为warn。业务错误使用error，恢复失败不再被debug过滤。未增加命令行/配置文件，当前可通过sv_log配置和set_levels调整级别。
+- app、test/sigma adaptor、本地308G BSP（含独立维护的IQ、校准及RGB代码）及test BSP日志改为SV_LOG_*并标明模块。不修改、不拦截原sv_element/SDK的日志，其内部仍可能同步输出串口，不能将本轮描述为进程全部日志均已异步。原校准数据fprintf及fopen/fclose/sprintf语句保持，仍可能写/tmp校准数据文件；它们不属于日志轮换文件。
+- utils/log.h移除全局LOGD定义，改用独立前缀SV_CHECK_AND_RETURN、SV_PTR_NULL_CHECK及SV_RETURN_STATUS_IF_ERROR；最后一个替代本地PRINT_ERRRET_INT调用，保留一次求值和原int32状态返回，不改公共头中的原宏。详计时头不再直接printf，各受影响CMake测试链接sv_hal_logging。用户屏蔽的startRecording仍保持注释，准备录像逻辑不变，运行文案改为Camera running避免误报录像已开始。
+- 在logging_test补充错误辅助宏返回值/求值次数、默认info过滤成功详细计时及debug启用用例。静态比对18个cpp去除日志/include后的token与原版一致，校准数据文件写入语句逐行核对未改；这是静态范围检查，不替代编译和上板。迁移审查发现校准before/after两条既有日志含4个%d却只有3个参数，修正为3个，避免debug启用时读取不存在的参数。
+- 本轮仍未编译、未运行测试或上板；git diff --check及只读审查后由用户Docker编译。板端应核对/userdata/log的info日志、重复启动追加、三文件轮换、SIGINT/SIGTERM退出、首帧时间，以及原公共库串口残留；详细debug与存储/队列异常测试另行验证，不宣称切换性能已验证。

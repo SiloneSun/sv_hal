@@ -1,3 +1,4 @@
+#include "utils/logging.h"
 #include "nv12_pull.h"
 #include <limits>
 
@@ -21,7 +22,7 @@ bool nv12_pull::start_capture()
         if (m_fd == -1) {
             const auto status = MI_SYS_GetFd(&m_up_chnport, &m_fd);
             if (status != MI_SUCCESS || m_fd < 0) {
-                LOGD("308G pull: GetFd failed, status=0x%x", status);
+                SV_LOG_ERROR("bsp.pull", "308G pull: GetFd failed, status=0x%x", status);
                 m_fd = -1;
                 return false;
             }
@@ -51,7 +52,7 @@ mem_pool::buf_ptr nv12_pull::process_buf(MI_SYS_BufInfo_t& info)
         frame.u32Stride[0] < m_width || frame.u32Stride[1] < m_width ||
         length > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
         if (!m_layout_warning) {
-            LOGD("308G pull: unsupported NV12 layout; dropping frame");
+            SV_LOG_WARN("bsp.pull", "308G pull: unsupported NV12 layout; dropping frame");
             m_layout_warning = true;
         }
         return nullptr;
@@ -64,7 +65,7 @@ mem_pool::buf_ptr nv12_pull::process_buf(MI_SYS_BufInfo_t& info)
     }
     if (!buffer) {
         if (!m_pool_warning) {
-            LOGD("308G pull: all 15 buffers in use; dropping new frames");
+            SV_LOG_WARN("bsp.pull", "308G pull: all 15 buffers in use; dropping new frames");
             m_pool_warning = true;
         }
         return nullptr;

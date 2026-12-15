@@ -1,4 +1,5 @@
 #include "hal_pipeline.h"
+#include "utils/reconfiguration_timing.h"
 #include <algorithm>
 #include <utility>
 
@@ -105,6 +106,7 @@ std::int8_t pipeline::invoke_configuration(const std::function<std::int8_t()>& c
 
 std::int8_t pipeline::stop_reconfiguration_nodes()
 {
+    sv_utils::reconfiguration_timing timing("stop_nodes");
     auto& state = *m_reconfiguration;
     for (const auto& feature : state.features) { m_features.at(feature).running = false; }
     // 对整个参与子图统一先停上游，不能逐 feature 停止而让共享源继续推给已停消费者。
@@ -114,14 +116,14 @@ std::int8_t pipeline::stop_reconfiguration_nodes()
         std::int8_t status;
         try { status = stop_node(*value); }
         catch (...) { status = CONTROL_INVALID_STATE; }
-        if (status != CONTROL_OK) { return status; }
+        if (status != CONTROL_OK) { return timing.finish(status); }
         for (const auto& feature : runner->second) {
             auto& nodes = m_features.at(feature).running_nodes;
             nodes.erase(std::remove(nodes.begin(), nodes.end(), value), nodes.end());
         }
         m_node_runners.erase(runner);
     }
-    return CONTROL_OK;
+    return timing.finish(CONTROL_OK);
 }
 
 std::int8_t pipeline::configure_input_ready_node(node& value, bool restoring)
@@ -135,13 +137,14 @@ std::int8_t pipeline::configure_input_ready_node(node& value, bool restoring)
 
 std::int8_t pipeline::set_reconfiguration_bindings(bool connected, bool restoring)
 {
+    sv_utils::reconfiguration_timing timing(connected ? (restoring ? "restore_bindings" : "connect_bindings") : "disconnect_bindings");
     auto& state = *m_reconfiguration;
     for (std::size_t n = 0; n < state.nodes.size(); ++n) {
         auto* value = connected ? state.nodes[n] : state.nodes[state.nodes.size() - 1 - n];
         if (connected) {
             // 拓扑保证上游已连接到当前节点，当前节点尚未连接任何下游。
             const auto configured = configure_input_ready_node(*value, restoring);
-            if (configured != CONTROL_OK) { return configured; }
+            if (configured != CONTROL_OK) { return timing.finish(configured); }
         }
         for (const auto index : state.edges) {
             auto& connection = m_edges[index];
@@ -156,17 +159,18 @@ std::int8_t pipeline::set_reconfiguration_bindings(bool connected, bool restorin
                 status = connected
                     ? connection.out->owner()->connect_next(*connection.in->owner(), connection.out->index(), connection.in->index())
                     : connection.out->owner()->disconnect_next(*connection.in->owner(), connection.out->index(), connection.in->index());
-            } catch (...) { return CONTROL_INVALID_STATE; }
+            } catch (...) { return timing.finish(CONTROL_INVALID_STATE); }
             if (connected && status != CONTROL_OK) { connection.binding_active = false; }
-            if (status != CONTROL_OK) { return status; }
+            if (status != CONTROL_OK) { return timing.finish(status); }
             connection.binding_active = connected;
         }
     }
-    return CONTROL_OK;
+    return timing.finish(CONTROL_OK);
 }
 
 std::int8_t pipeline::restart_reconfiguration_nodes()
 {
+    sv_utils::reconfiguration_timing timing("restart_nodes");
     auto& state = *m_reconfiguration;
     for (auto it = state.nodes.rbegin(); it != state.nodes.rend(); ++it) {
         auto* value = *it;
@@ -174,12 +178,12 @@ std::int8_t pipeline::restart_reconfiguration_nodes()
         if (saved == state.runners.end() || saved->second.empty()) { continue; }
         // 先完整记录运行申请，start 部分失败时恢复流程才能停止这个节点。
         auto users = saved->second;
-        if (!m_node_runners.emplace(value, std::move(users)).second) { return CONTROL_INVALID_STATE; }
+        if (!m_node_runners.emplace(value, std::move(users)).second) { return timing.finish(CONTROL_INVALID_STATE); }
         for (const auto& feature : saved->second) { m_features.at(feature).running_nodes.push_back(value); }
         std::int8_t status;
         try { status = start_node(*value); }
         catch (...) { status = CONTROL_INVALID_STATE; }
-        if (status != CONTROL_OK) { return status; }
+        if (status != CONTROL_OK) { return timing.finish(status); }
     }
     for (const auto& feature : state.features) {
         auto& resource = m_features.at(feature);
@@ -187,7 +191,7 @@ std::int8_t pipeline::restart_reconfiguration_nodes()
         resource.runtime_failed = false;
         resource.cleanup_status = CONTROL_OK;
     }
-    return CONTROL_OK;
+    return timing.finish(CONTROL_OK);
 }
 
 void pipeline::finish_reconfiguration()
@@ -201,6 +205,7 @@ void pipeline::finish_reconfiguration()
 
 std::int8_t pipeline::recover_reconfiguration()
 {
+    sv_utils::reconfiguration_timing timing("rollback");
     std::int8_t status;
     try {
         status = stop_reconfiguration_nodes();
@@ -215,7 +220,7 @@ std::int8_t pipeline::recover_reconfiguration()
     } catch (...) { status = CONTROL_INVALID_STATE; }
     if (status == CONTROL_OK) { finish_reconfiguration(); }
     else { m_reconfiguration->cleanup_status = status; }
-    return status;
+    return timing.finish(status);
 }
 
 std::int8_t pipeline::reconfigure_features(reconfiguration_plan plan)
@@ -229,6 +234,7 @@ std::int8_t pipeline::reconfigure_features(reconfiguration_plan plan)
     const auto validated = validate_reconfiguration(*state);
     if (validated != CONTROL_OK) { return validated; }
     m_reconfiguration = std::move(state);
+    sv_utils::reconfiguration_timing timing("pipeline_total");
     std::int8_t status;
     try {
         status = stop_reconfiguration_nodes();
@@ -242,14 +248,14 @@ std::int8_t pipeline::reconfigure_features(reconfiguration_plan plan)
     } catch (...) { status = CONTROL_INVALID_STATE; }
     if (status != CONTROL_OK) {
         recover_reconfiguration();
-        return status;
+        return timing.finish(status);
     }
     // 无分配提交：连接和启停全部成功后，才替换未来 release 所执行的配置恢复。
     for (std::size_t i = 0; i < m_reconfiguration->cleanup_actions.size(); ++i) {
         m_reconfiguration->cleanup_actions[i]->restore.swap(m_reconfiguration->plan.cleanups[i].restore_on_release);
     }
     finish_reconfiguration();
-    return CONTROL_OK;
+    return timing.finish(CONTROL_OK);
 }
 
 std::int8_t pipeline::retry_reconfiguration()

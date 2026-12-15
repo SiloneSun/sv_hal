@@ -1,4 +1,5 @@
 // SX_MP_PORT_BEGIN: from base eef778c67c54cecae1de8d5c0fc7985b9cfd250f, author sunxilong <sunxilong@seevision.cn>, local snapshot of sv_stream_demo/camera/fb/rgb_utils/rgb_utils.cpp
+#include "utils/logging.h"
 #include "rgb_utils.h"
 #include <string.h>
 #include <cstdlib>
@@ -783,7 +784,7 @@ void copy_rgb888_centered(const void* display_data, void* m_framebuffer,
 {
     // 空指针检查
     if (!display_data || !m_framebuffer || src_w <=0 || src_h <=0 || dst_w <=0 || dst_h <=0) {
-        LOGE("copy_rgb888_centered: invalid parameters!");
+        SV_LOG_ERROR("bsp.rgb", "copy_rgb888_centered: invalid parameters!");
         return;
     }
 

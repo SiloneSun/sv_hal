@@ -1,3 +1,4 @@
+#include "utils/logging.h"
 #include "sigma_308_frame_sink.h"
 #include "sigma_308_element_control.h"
 #include "sv_render_file.h"
@@ -22,7 +23,7 @@ std::int8_t sigma_308_frame_sink::prepare_file(const std::string& path)
                       std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
     auto file = sv::sv_render_file::get_instance(name, path, 0);
     if (!file) {
-        LOGD("308G file: failed to open '%s'", path.c_str());
+        SV_LOG_ERROR("adaptor.file", "308G file: failed to open '%s'", path.c_str());
         return hal::CONTROL_INVALID_STATE;
     }
     if (!file->get_inport(0)) { return hal::CONTROL_INVALID_STATE; }

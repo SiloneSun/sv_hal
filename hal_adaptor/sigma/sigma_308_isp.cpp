@@ -1,4 +1,6 @@
+#include "utils/logging.h"
 #include "sigma_308_isp.h"
+#include "utils/reconfiguration_timing.h"
 #include "sigma_308_element_control.h"
 #include "bsp/308g/preview_isp.h"
 #include "bsp/308g/calibration/calibrate_service.h"
@@ -23,7 +25,7 @@ std::int8_t sigma_308_isp::init()
     // 与 SEE0115 一致：先初始化 Sensor/VIF，再查询模组、创建 ISP。
     MI_SNR_PlaneInfo_t plane{};
     if (MI_SNR_GetPlaneInfo(0, 0, &plane) != MI_SUCCESS) {
-        LOGD("308G ISP: query Sensor 0 failed; initialize Sensor/VIF first");
+        SV_LOG_ERROR("adaptor.isp", "308G ISP: query Sensor 0 failed; initialize Sensor/VIF first");
         return hal::CONTROL_INVALID_STATE;
     }
     const bool ts_module = std::strncmp(reinterpret_cast<const char*>(plane.s8SensorName),
@@ -33,21 +35,21 @@ std::int8_t sigma_308_isp::init()
     // 不把缺少 IQ 的情况推迟到后台线程，也不悄悄换成另一个模组的 IQ。
     std::ifstream iq(iq_file, std::ios::binary);
     if (!iq.good()) {
-        LOGD("308G ISP: IQ file unavailable: %s", iq_file);
+        SV_LOG_ERROR("adaptor.isp", "308G ISP: IQ file unavailable: %s", iq_file);
         return hal::CONTROL_INVALID_STATE;
     }
     // 在 ISP 统一校正方向，让所有下游节点使用同一方向的图像。
     auto isp = bsp_308g::preview_isp::create("hal308_isp", 0, {0}, iq_file,
                                           sv::sv_isp::rotate_180);
     if (!isp) {
-        LOGD("308G ISP: creation failed");
+        SV_LOG_ERROR("adaptor.isp", "308G ISP: creation failed");
         return hal::CONTROL_INVALID_STATE;
     }
     // 服务为进程级静态实例，生命周期覆盖 ISP 及其校准线程。
     isp->set_calibrate_interface(bsp_308g::calibrate_service::get_instance());
     if (!isp->get_inport(0)) { return hal::CONTROL_INVALID_STATE; }
     m_bsp = std::move(isp);
-    LOGD("308G ISP: initialized, IQ=%s", iq_file);
+    SV_LOG_INFO("adaptor.isp", "308G ISP: initialized, IQ=%s", iq_file);
     return hal::CONTROL_OK;
 }
 
@@ -119,18 +121,24 @@ std::int8_t sigma_308_isp::complete_input_binding(std::uint32_t index)
     // 不调用initISP。原接口内部与IQ加载共用校正锁。
     if (!m_input_calibration_pending) { return hal::CONTROL_OK; }
     if (!m_bsp->is_bin_loaded()) { return hal::CONTROL_INVALID_STATE; }
-    const auto result = m_bsp->recalibrate_shading();
-    LOGD("308G ISP: retained channel shading recalibration result=%d", result);
-    if (result != 0) { return hal::CONTROL_INVALID_STATE; }
+    sv_utils::reconfiguration_timing timing("isp_input_calibration_total");
+    int result;
+    {
+        sv_utils::reconfiguration_timing stage("isp_recalibrate_shading");
+        result = stage.finish(m_bsp->recalibrate_shading());
+    }
+    SV_LOG_AT(result == 0 ? sv_log::level::debug : sv_log::level::error, "adaptor.isp",
+              "308G ISP: retained channel shading recalibration result=%d", result);
+    if (result != 0) { return static_cast<std::int8_t>(timing.finish(hal::CONTROL_INVALID_STATE)); }
     // 沿用首次校正后的曝光时间约束，但不重复initISP或覆盖其他效果设置。
     constexpr std::uint32_t kMicrosecondsPerSecond = 1000000;
     constexpr std::uint32_t kMinimumExposureUs = 100;
     const auto fps = input->get_fps();
     if (fps <= 0 || m_bsp->SetExposureTimeRange(kMinimumExposureUs, kMicrosecondsPerSecond / fps) != 0) {
-        return hal::CONTROL_INVALID_STATE;
+        return static_cast<std::int8_t>(timing.finish(hal::CONTROL_INVALID_STATE));
     }
     m_input_calibration_pending = false;
-    return hal::CONTROL_OK;
+    return static_cast<std::int8_t>(timing.finish(hal::CONTROL_OK));
 }
 
 bool sigma_308_isp::prepare_input(
