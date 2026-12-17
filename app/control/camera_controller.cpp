@@ -118,7 +118,7 @@ std::optional<camera_result> camera_controller::query(std::uint64_t id) const
     return std::nullopt;
 }
 
-camera_control_snapshot camera_controller::snapshot() const
+camera_control_snapshot camera_controller::query_status() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto value = m_snapshot;

@@ -4,6 +4,7 @@
 #include "test_form.h"
 #include "test_page.h"
 #include "http_config.h"
+#include "gimbal_routes.h"
 #include <httplib.h>
 #include "utils/logging.h"
 #include <atomic>
@@ -211,8 +212,8 @@ std::string status_json(const camera_control_snapshot& value, const std::string&
 
 class web_server::implementation {
 public:
-    explicit implementation(camera_control& value, test_control* test_endpoint)
-        : control(value), tests(test_endpoint), session(new_session())
+    explicit implementation(application_control& endpoint)
+        : application(endpoint), session(new_session()), gimbal_http(endpoint, session, accepting)
     {
         // 上游Linux默认启用SO_REUSEPORT，会让两个进程共同占用同一控制端口。
         // 本模块只允许一个监听者，SO_REUSEADDR仍允许正常停止后快速重启。
@@ -231,6 +232,7 @@ public:
             SV_LOG_ERROR("web", "HTTP request processing failed");
             error_response(response, 500, "request_processing_failed");
         });
+        gimbal_http.attach(server);
         server.Get("/", [](const httplib::Request&, httplib::Response& response) {
             response.set_header("Cache-Control", "no-store");
             response.set_header("X-Content-Type-Options", "nosniff");
@@ -238,7 +240,7 @@ public:
             response.set_content(kCameraWebPage, "text/html; charset=utf-8");
         });
         server.Get("/api/status", [this](const httplib::Request&, httplib::Response& response) {
-            json_response(response, 200, status_json(control.snapshot(), session));
+            json_response(response, 200, status_json(application.query_camera_status(), session));
         });
         server.Get("/testing.js", [](const httplib::Request&, httplib::Response& response) {
             response.set_header("Cache-Control", "no-store");
@@ -246,14 +248,15 @@ public:
             response.set_content(kTestPageScript, "application/javascript; charset=utf-8");
         });
         server.Get("/api/tests/status", [this](const httplib::Request&, httplib::Response& response) {
-            if (!tests) { error_response(response, 503, "testing_unavailable"); return; }
-            json_response(response, 200, test_status_json(tests->test_status(), session));
+            const auto status = application.query_test_status();
+            if (!status) { error_response(response, 503, "testing_unavailable"); return; }
+            json_response(response, 200, test_status_json(*status, session));
         });
         server.Post("/api/tests/start", [this](const httplib::Request& request, httplib::Response& response) {
             if (!test_request_allowed(request, response)) { return; }
             test_config config;
             if (!parse_test_form(request.params, config)) { error_response(response, 400, "invalid_test_parameters"); return; }
-            const auto result = tests->start_test(config);
+            const auto result = application.submit(start_test_command{config});
             if (result.status == test_submission_status::accepted) {
                 json_response(response, 202, "{\"session\":\"" + session + "\",\"id\":\"" + std::to_string(result.id) + "\"}");
             } else if (result.status == test_submission_status::invalid) { error_response(response, 400, "invalid_test_parameters"); }
@@ -268,7 +271,7 @@ public:
                 parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) {
                 error_response(response, 400, "invalid_test_id"); return;
             }
-            if (!tests->stop_test(id)) { error_response(response, 409, "test_not_active_or_id_changed"); return; }
+            if (!application.submit(stop_test_command{id})) { error_response(response, 409, "test_not_active_or_id_changed"); return; }
             json_response(response, 202, "{\"session\":\"" + session + "\",\"id\":\"" + std::to_string(id) + "\"}");
         });
         server.Post("/api/commands", [this](const httplib::Request& request, httplib::Response& response) {
@@ -286,7 +289,7 @@ public:
 
     bool test_request_allowed(const httplib::Request& request, httplib::Response& response)
     {
-        if (!accepting.load() || !tests) { error_response(response, 503, "testing_unavailable"); return false; }
+        if (!accepting.load() || !application.query_test_status()) { error_response(response, 503, "testing_unavailable"); return false; }
         if (request.get_header_value("X-SV-HAL-Session") != session) {
             error_response(response, 409, "session_changed_refresh_status"); return false;
         }
@@ -315,7 +318,7 @@ public:
         if (!parse_recording_form(request.params, command)) {
             error_response(response, 400, "invalid_recording_parameters"); return;
         }
-        const auto result = control.submit(command);
+        const auto result = application.submit(command);
         if (result.status == submission_status::accepted) {
             json_response(response, 202, "{\"session\":\"" + session + "\",\"id\":\"" + std::to_string(result.id) +
                           "\",\"state\":\"queued\"}");
@@ -340,7 +343,7 @@ public:
         if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || id == 0) {
             error_response(response, 400, "invalid_request_id"); return;
         }
-        const auto value = control.query(id);
+        const auto value = application.query_camera_command_result(id);
         if (!value) { error_response(response, 404, "request_unknown_or_expired"); return; }
         const std::string status = value->camera_status ? std::to_string(*value->camera_status) : "null";
         std::ostringstream output;
@@ -376,23 +379,23 @@ public:
         return;
     }
 
-    camera_control& control;
-    test_control* tests;
+    application_control& application;
     const std::string session;
     owned_server server;
     std::atomic<bool> accepting{false};
+    gimbal_routes gimbal_http;
     std::thread thread;
     int bound_port{0};
 };
 
-web_server::web_server(camera_control& control, test_control* tests) : m_control(control), m_tests(tests) {}
+web_server::web_server(application_control& application) : m_application(application) {}
 web_server::~web_server() { stop(); }
 
 bool web_server::start(const web_config& config)
 {
     if (m_impl || config.bind_address.empty() || config.port < 0 || config.port > 65535) { return false; }
     try {
-        auto created = std::make_unique<implementation>(m_control, m_tests);
+        auto created = std::make_unique<implementation>(m_application);
         if (config.port == 0) { created->bound_port = created->server.bind_to_any_port(config.bind_address); }
         else if (created->server.bind_to_port(config.bind_address, config.port)) { created->bound_port = config.port; }
         if (created->bound_port <= 0) {

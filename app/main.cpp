@@ -1,6 +1,7 @@
 #include "app/testing/test_runner.h"
 #include "camera/camera.h"
 #include "control/camera_controller.h"
+#include "control/application_controller.h"
 #include "hal/hal_node_factory.h"
 #include "utils/logging.h"
 #include <chrono>
@@ -93,8 +94,11 @@ int run_camera_application()
     sx_app::camera_controller controller(camera, factory->get_orientation_test_control());
     sx_app::test_recording_files test_files;
     sx_app::test_runner tests(controller, test_files);
+    // App持有云台并接收各协议的业务命令；Web只借用App入口。
+    // 构造不打开串口、不使能电机，实际通信仍在云台独立线程。
+    sx_app::application_controller application(controller, &tests, factory->create_gimbal());
 #ifdef SV_HAL_ENABLE_WEB
-    sx_app::web_server web(controller, &tests);
+    sx_app::web_server web(application);
     if (result == 0 && !exit_requested) {
         const auto config = web_configuration();
         if (!config || !web.start(*config)) {
@@ -125,6 +129,7 @@ int run_camera_application()
             controller.process_one();
         }
     }
+    application.close();
     controller.close();
     // 初始化或启动部分失败时也尝试清理；分别检查，避免短路跳过 deinit。
     const int stop_status = camera.stop();

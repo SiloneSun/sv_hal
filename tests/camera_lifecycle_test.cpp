@@ -408,7 +408,7 @@ int main()
             return *control.query(command.id)->camera_status;
         };
         check(run(sx_app::camera_operation::test_landscape) == 0, "landscape reuses normal rotation path");
-        auto state = control.snapshot();
+        auto state = control.query_status();
         check(state.camera.sensor->width == 3840 && state.camera.preview_output->width == 302 &&
               state.camera.recording->encoder.width == 3840 && state.camera.preview_running && !state.camera.recording_running,
               "simulated rotation updates source preview and recording preheat");
@@ -416,14 +416,14 @@ int main()
         check(run(sx_app::camera_operation::test_orientation_release) == hal::CONTROL_WOULD_BLOCK && orientation.enabled,
               "active recording cannot return physical orientation source");
         check(run(sx_app::camera_operation::test_portrait) == hal::CONTROL_WOULD_BLOCK &&
-              control.snapshot().camera.test_rotation == hal::display_rotation::ROTATION_90 &&
-              control.snapshot().camera.recording_running, "running recording rejects simulation before changing source");
+              control.query_status().camera.test_rotation == hal::display_rotation::ROTATION_90 &&
+              control.query_status().camera.recording_running, "running recording rejects simulation before changing source");
         check(run(sx_app::camera_operation::stop_recording) == 0 && run(sx_app::camera_operation::test_portrait) == 0,
               "stop allows portrait preheat update");
         check(run(sx_app::camera_operation::stop_preview) == 0 && run(sx_app::camera_operation::release_recording) == 0 &&
               run(sx_app::camera_operation::release_preview) == 0 && run(sx_app::camera_operation::test_orientation_release) == 0,
               "cleanup returns physical direction source");
-        check(!orientation.enabled && !control.snapshot().camera.test_rotation && control.release_session(*token),
+        check(!orientation.enabled && !control.query_status().camera.test_rotation && control.release_session(*token),
               "simulation disabled before session returns");
         check(camera.deinit() == 0, "cleanup rotation fixture");
     }

@@ -68,7 +68,8 @@ struct camera_control_snapshot {
     camera_status camera; // 执行期间保留上次完成后快照，active/polling明确标记忙。
 };
 
-// 协议模块仅持有该接口；查询和提交允许多线程访问，不持有HTTP/JSON或平台类型。
+// App内部相机控制边界；协议模块通过application_control提交业务命令。
+// 查询和提交允许多线程访问，不持有HTTP/JSON或平台类型。
 // 请求等待超时/客户端断开不取消命令。不提供自动重试；重复提交可能重复执行。
 // query无结果表示编号无效或终态已过期，不能理解为未执行或直接自动重发。
 // 结果窗口固定64条；只回收终态，排队/执行中的结果始终保留。
@@ -77,10 +78,10 @@ public:
     virtual ~camera_control() = default;
     virtual submission submit(const camera_command& command) = 0;
     virtual std::optional<camera_result> query(std::uint64_t id) const = 0;
-    virtual camera_control_snapshot snapshot() const = 0;
+    virtual camera_control_snapshot query_status() const = 0;
 };
 // 协议无关的独占控制会话；令牌只交给持有者，不向网页发布。
-// 获取时要求队列空闲且没有录制/异常清理；query/snapshot仍可访问。
+// 获取时要求队列空闲且没有录制/异常清理；query/query_status仍可访问。
 class camera_control_session : public camera_control {
 public:
     virtual std::optional<std::uint64_t> acquire_session() = 0;

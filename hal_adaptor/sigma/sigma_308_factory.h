@@ -11,6 +11,7 @@ public:
     int set_test_enabled(bool enabled) override;
     int set_test_rotation(hal::display_rotation rotation) override;
     std::unique_ptr<hal::pipeline_backend> create_pipeline_backend() override;
+    std::unique_ptr<hal::gimbal_hal> create_gimbal() override;
     sigma_308_factory();
     ~sigma_308_factory() override;
     std::int32_t query_node_support(hal::HW_TYPE type, hal::node_id id) const override;

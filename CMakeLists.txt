@@ -30,6 +30,9 @@ set(HAL_HEADER_FILES)
 set(HAL_INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}")
 
 set(HAL_MODULE_DIRS app hal "${HAL_PLATFORM_DIR}" utils)
+if(HAL_PLATFORM STREQUAL "sigma_308")
+    list(APPEND HAL_MODULE_DIRS hal_adaptor/zhiyun bsp/308g/gimbal)
+endif()
 if(HAL_PLATFORM STREQUAL "test")
     list(APPEND HAL_MODULE_DIRS bsp/test)
 endif()
@@ -149,6 +152,32 @@ if(BUILD_TESTING AND HAL_PLATFORM STREQUAL "test")
 endif()
 
 if(BUILD_TESTING)
+    add_executable(gimbal_protocol_test tests/gimbal_protocol_test.cpp bsp/308g/gimbal/zhiyun_protocol.cpp)
+    target_include_directories(gimbal_protocol_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME gimbal_protocol COMMAND gimbal_protocol_test)
+    add_executable(gimbal_serial_test tests/gimbal_serial_test.cpp
+        bsp/308g/gimbal/zhiyun_serial.cpp bsp/308g/gimbal/zhiyun_protocol.cpp)
+    target_include_directories(gimbal_serial_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(gimbal_serial_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME gimbal_serial COMMAND gimbal_serial_test)
+    set_tests_properties(gimbal_serial PROPERTIES TIMEOUT 10)
+    add_executable(zhiyun_gimbal_test tests/zhiyun_gimbal_test.cpp
+        hal_adaptor/zhiyun/zhiyun_gimbal.cpp bsp/308g/gimbal/zhiyun_serial.cpp bsp/308g/gimbal/zhiyun_protocol.cpp)
+    target_include_directories(zhiyun_gimbal_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(zhiyun_gimbal_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME zhiyun_gimbal COMMAND zhiyun_gimbal_test)
+    set_tests_properties(zhiyun_gimbal PROPERTIES TIMEOUT 10)
+    add_executable(application_controller_test tests/application_controller_test.cpp
+        app/control/application_controller.cpp app/gimbal/gimbal_controller.cpp)
+    target_include_directories(application_controller_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(application_controller_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME application_controller COMMAND application_controller_test)
+    set_tests_properties(application_controller PROPERTIES TIMEOUT 10)
+    add_executable(gimbal_controller_test tests/gimbal_controller_test.cpp app/gimbal/gimbal_controller.cpp)
+    target_include_directories(gimbal_controller_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(gimbal_controller_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME gimbal_controller COMMAND gimbal_controller_test)
+    set_tests_properties(gimbal_controller PROPERTIES TIMEOUT 10)
     # 不依赖SDK，用protected虚接口与真实文件验证单节点访问桥不触碰旁路。
     add_executable(single_element_control_test
         tests/single_element_control_test.cpp

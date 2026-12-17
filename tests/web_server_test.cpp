@@ -12,45 +12,6 @@ namespace {
 void check(bool condition) { if (!condition) { std::abort(); } return; }
 
 // 只替代协议边界，真实HTTP监听/请求解析/响应和线程生命周期均由生产实现执行。
-class control_endpoint final : public sx_app::camera_control {
-public:
-    sx_app::submission submit(const sx_app::camera_command& command) override
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        ++calls;
-        operation = command.operation;
-        last_command = command;
-        if (reject) { return {sx_app::submission_status::queue_full, 0}; }
-        return {sx_app::submission_status::accepted, 42};
-    }
-    std::optional<sx_app::camera_result> query(std::uint64_t id) const override
-    {
-        if (id != 42) { return std::nullopt; }
-        std::lock_guard<std::mutex> lock(mutex);
-        sx_app::camera_result result{42, operation, sx_app::request_state::completed, hal::CONTROL_INVALID_STATE};
-        if (operation == sx_app::camera_operation::query_recording_capabilities) {
-            result.camera_status = 0;
-            result.capabilities = sx_app::recording_capabilities{last_command.capability_query,
-                {3840,2160,30,1}, {{hal::video_codec::H264,1920,1080,30,1,31457280}}};
-        }
-        return result;
-    }
-    sx_app::camera_control_snapshot snapshot() const override
-    {
-        sx_app::camera_control_snapshot value;
-        value.camera.preview_prepared = true;
-        value.camera.preview_resources_present = true;
-        value.camera.sensor = hal::sensor_mode{3840, 2160, 30, 1};
-        value.operations = sx_app::camera_availability(value);
-        return value;
-    }
-    mutable std::mutex mutex;
-    sx_app::camera_command last_command;
-    unsigned calls{0};
-    bool reject{false};
-    sx_app::camera_operation operation{sx_app::camera_operation::stop_preview};
-};
-
 class test_endpoint final : public sx_app::test_control {
 public:
     sx_app::test_snapshot value;
@@ -66,6 +27,83 @@ public:
         value.stop_requested = true; return true;
     }
     sx_app::test_snapshot test_status() const override { return value; }
+};
+
+// Web测试只模拟App命令入口，不提供可供Web直接调用的云台控制对象。
+class gimbal_endpoint {
+public:
+    sx_app::gimbal_command_reply submit(const sx_app::gimbal_command& command) {
+        using operation = sx_app::app_gimbal_operation;
+        last_command = command;
+        if (command.operation == operation::acquire) { return {0, 0, 55}; }
+        if (command.operation == operation::input) {
+            ++inputs;
+            const bool valid = command.token == 55 && command.sequence == 1 && command.yaw == 1 && command.speed == 0.5f;
+            return {valid ? 0 : -4, 0, 0};
+        }
+        if (command.operation == operation::relinquish) {
+            if (command.token == 55) { ++releases; }
+            return {0, 0, 0};
+        }
+        ++commands; return {0, 123, 0};
+    }
+    sx_app::gimbal_snapshot snapshot() const {
+        sx_app::gimbal_snapshot result; result.supported = true; result.accepting = true; return result;
+    }
+    sx_app::gimbal_command last_command;
+    std::atomic<unsigned> commands{0}, inputs{0}, releases{0};
+};
+
+class control_endpoint final : public sx_app::application_control {
+public:
+    sx_app::submission submit(const sx_app::camera_command& command) override
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++calls;
+        operation = command.operation;
+        last_command = command;
+        if (reject) { return {sx_app::submission_status::queue_full, 0}; }
+        return {sx_app::submission_status::accepted, 42};
+    }
+    std::optional<sx_app::camera_result> query_camera_command_result(std::uint64_t id) const override
+    {
+        if (id != 42) { return std::nullopt; }
+        std::lock_guard<std::mutex> lock(mutex);
+        sx_app::camera_result result{42, operation, sx_app::request_state::completed, hal::CONTROL_INVALID_STATE};
+        if (operation == sx_app::camera_operation::query_recording_capabilities) {
+            result.camera_status = 0;
+            result.capabilities = sx_app::recording_capabilities{last_command.capability_query,
+                {3840,2160,30,1}, {{hal::video_codec::H264,1920,1080,30,1,31457280}}};
+        }
+        return result;
+    }
+    sx_app::camera_control_snapshot query_camera_status() const override
+    {
+        sx_app::camera_control_snapshot value;
+        value.camera.preview_prepared = true;
+        value.camera.preview_resources_present = true;
+        value.camera.sensor = hal::sensor_mode{3840, 2160, 30, 1};
+        value.operations = sx_app::camera_availability(value);
+        return value;
+    }
+    sx_app::test_submission submit(const sx_app::start_test_command& command) override {
+        return tests ? tests->start_test(command.config) : sx_app::test_submission{};
+    }
+    bool submit(const sx_app::stop_test_command& command) override { return tests && tests->stop_test(command.id); }
+    sx_app::gimbal_command_reply submit(const sx_app::gimbal_command& command) override {
+        return gimbal ? gimbal->submit(command) : sx_app::gimbal_command_reply{hal::CONTROL_UNSUPPORTED, 0, 0};
+    }
+    std::optional<sx_app::test_snapshot> query_test_status() const override {
+        return tests ? std::optional<sx_app::test_snapshot>{tests->test_status()} : std::nullopt;
+    }
+    sx_app::gimbal_snapshot query_gimbal_status() const override { return gimbal ? gimbal->snapshot() : sx_app::gimbal_snapshot{}; }
+    test_endpoint* tests{nullptr};
+    gimbal_endpoint* gimbal{nullptr};
+    mutable std::mutex mutex;
+    sx_app::camera_command last_command;
+    unsigned calls{0};
+    bool reject{false};
+    sx_app::camera_operation operation{sx_app::camera_operation::stop_preview};
 };
 
 std::string session_from(const std::string& text)
@@ -103,12 +141,13 @@ int main()
     check(script && script->status == 200 && script->body.find("refreshTests") != std::string::npos);
     {
         test_endpoint tests;
-        sx_app::web_server testing_web(endpoint, &tests);
+        control_endpoint application; application.tests = &tests;
+        sx_app::web_server testing_web(application);
         check(testing_web.start({"127.0.0.1", 0}));
         httplib::Client testing_client("127.0.0.1", testing_web.port());
-        auto testing_status = testing_client.Get("/api/tests/status");
-        check(testing_status && testing_status->status == 200 && testing_status->body.find("\"active\":false") != std::string::npos);
-        const httplib::Headers testing_headers{{"X-SV-HAL-Session", session_from(testing_status->body)}};
+        auto query_test_status = testing_client.Get("/api/tests/status");
+        check(query_test_status && query_test_status->status == 200 && query_test_status->body.find("\"active\":false") != std::string::npos);
+        const httplib::Headers testing_headers{{"X-SV-HAL-Session", session_from(query_test_status->body)}};
         const std::string form = "case=preview_cycle&rounds=2&interval_ms=100&active_ms=1000";
         auto bad_session = testing_client.Post("/api/tests/start", form, "application/x-www-form-urlencoded");
         check(bad_session && bad_session->status == 409);
@@ -138,6 +177,39 @@ int main()
         check(monkey_status && monkey_status->status == 200 && monkey_status->body.find("\"seed\":4294967295") != std::string::npos &&
               monkey_status->body.find("\"completed_operations\":0") != std::string::npos);
         testing_web.stop();
+    }
+
+    {
+        gimbal_endpoint gimbal;
+        control_endpoint application; application.gimbal = &gimbal;
+        sx_app::web_server with_gimbal(application);
+        check(with_gimbal.start({"127.0.0.1", 0}));
+        httplib::Client peer("127.0.0.1", with_gimbal.port());
+        auto status = peer.Get("/api/gimbal/status"); check(status && status->status == 200);
+        const httplib::Headers gimbal_headers{{"X-SV-HAL-Session", session_from(status->body)}};
+        auto page = peer.Get("/gimbal"); check(page && page->status == 200 && page->body.find("停止手动移动") != std::string::npos);
+        const auto gimbal_before = application.query_gimbal_status();
+        check(gimbal_before.supported);
+        auto missing_session = peer.Post("/api/gimbal/control", "operation=enable", "application/x-www-form-urlencoded");
+        check(missing_session && missing_session->status == 409 && gimbal.commands == 0);
+        auto extra = peer.Post("/api/gimbal/control", gimbal_headers, "operation=enable&extra=1", "application/x-www-form-urlencoded");
+        check(extra && extra->status == 400 && gimbal.commands == 0);
+        auto acquire = peer.Post("/api/gimbal/control", gimbal_headers, "operation=acquire", "application/x-www-form-urlencoded");
+        check(acquire && acquire->status == 200 && acquire->body.find("55") != std::string::npos);
+        auto input = peer.Post("/api/gimbal/control", gimbal_headers,
+            "operation=input&token=55&sequence=1&yaw=100&pitch=0&roll=0&speed=50", "application/x-www-form-urlencoded");
+        check(input && input->status == 200 && gimbal.inputs == 1);
+        auto invalid = peer.Post("/api/gimbal/control", gimbal_headers,
+            "operation=input&token=55&sequence=1&yaw=101&pitch=0&roll=0&speed=50", "application/x-www-form-urlencoded");
+        check(invalid && invalid->status == 400 && gimbal.inputs == 1);
+        auto duplicate = peer.Post("/api/gimbal/control", gimbal_headers,
+            "operation=input&token=55&sequence=1&yaw=100&yaw=0&pitch=0&roll=0&speed=50", "application/x-www-form-urlencoded");
+        check(duplicate && duplicate->status == 400 && gimbal.inputs == 1);
+        auto accepted = peer.Post("/api/gimbal/control", gimbal_headers, "operation=stop", "application/x-www-form-urlencoded");
+        check(accepted && accepted->status == 202 && gimbal.commands == 1);
+        auto release = peer.Post("/api/gimbal/control", gimbal_headers, "operation=relinquish&token=55", "application/x-www-form-urlencoded");
+        check(release && release->status == 200 && gimbal.releases == 1);
+        with_gimbal.stop();
     }
 
     auto no_session = client.Post("/api/commands", "operation=start_preview", "application/x-www-form-urlencoded");

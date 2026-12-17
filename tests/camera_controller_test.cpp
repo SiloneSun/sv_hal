@@ -49,8 +49,8 @@ void test_close_during_execution()
             factory.ready.wait(lock, [&] { return factory.entered; });
         }
         check(control.query(active.id)->state == request_state::executing);
-        check(control.snapshot().active_request == active.id);
-        for (const auto& operation : control.snapshot().operations) {
+        check(control.query_status().active_request == active.id);
+        for (const auto& operation : control.query_status().operations) {
             check(!operation.enabled && operation.reason == availability_reason::executing);
         }
         control.close();
@@ -67,7 +67,7 @@ void test_close_during_execution()
     closer.join();
     check(control.query(active.id)->state == request_state::completed);
     check(control.query(active.id)->camera_status == hal::CONTROL_UNSUPPORTED);
-    check(control.snapshot().active_request == 0 && !control.snapshot().accepting);
+    check(control.query_status().active_request == 0 && !control.query_status().accepting);
     check(!control.process_one());
     return;
 }
@@ -82,13 +82,13 @@ int main()
     camera_controller control(device);
     camera_control& endpoint = control;
     const auto token = control.acquire_session();
-    check(token && control.snapshot().exclusively_owned && !control.acquire_session());
+    check(token && control.query_status().exclusively_owned && !control.acquire_session());
     check(control.submit({camera_operation::stop_preview, {}}).status == submission_status::exclusively_owned);
     check(control.submit_session(*token + 1, {}).status == submission_status::exclusively_owned);
     const auto owned = control.submit_session(*token, {camera_operation::stop_preview, {}});
     check(owned.status == submission_status::accepted && !control.release_session(*token));
     check(control.process_one() && control.query(owned.id)->camera_status == 0);
-    check(control.release_session(*token) && !control.snapshot().exclusively_owned);
+    check(control.release_session(*token) && !control.query_status().exclusively_owned);
     check(!control.release_session(*token));
 
     check(endpoint.submit({static_cast<camera_operation>(999), {}}).status == submission_status::invalid_command);
@@ -104,14 +104,14 @@ int main()
     check(endpoint.query(first.id)->state == request_state::queued);
     check(!control.acquire_session());
     check(!endpoint.query(first.id)->camera_status.has_value());
-    for (const auto& operation : endpoint.snapshot().operations) {
+    for (const auto& operation : endpoint.query_status().operations) {
         check(!operation.enabled && operation.reason == availability_reason::queued);
     }
     // 提交成功不代表相机成功；不支持的平台在真正执行时返回失败。
     check(control.process_one());
     check(endpoint.query(first.id)->state == request_state::completed);
     check(endpoint.query(first.id)->camera_status == hal::CONTROL_UNSUPPORTED);
-    check(endpoint.snapshot().active_request == 0);
+    check(endpoint.query_status().active_request == 0);
     const auto second = endpoint.submit({camera_operation::stop_preview, {}});
     bool ran = true;
     std::thread wrong_thread([&] { ran = control.process_one(); });
@@ -132,11 +132,11 @@ int main()
         cancelled = submitted.id;
     }
     check(endpoint.submit({camera_operation::stop_preview, {}}).status == submission_status::queue_full);
-    check(endpoint.snapshot().pending_requests == kCameraQueueCapacity);
+    check(endpoint.query_status().pending_requests == kCameraQueueCapacity);
     control.close();
     check(endpoint.query(cancelled)->state == request_state::cancelled);
     check(!endpoint.query(cancelled)->camera_status.has_value());
-    check(endpoint.snapshot().pending_requests == 0 && !endpoint.snapshot().accepting);
+    check(endpoint.query_status().pending_requests == 0 && !endpoint.query_status().accepting);
     check(endpoint.submit({camera_operation::stop_preview, {}}).status == submission_status::closed);
     check(!control.process_one());
     control.close();

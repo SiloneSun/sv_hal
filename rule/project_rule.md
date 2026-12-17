@@ -809,7 +809,7 @@
 
 ### 25.1 协议无关的相机控制入口与主线程调度（2026-12-15）
 
-- 用户确认第一步采用app/control：camera_control是协议模块依赖的业务接口，camera_controller引用既有camera并在构造线程执行操作。命令覆盖预览/录像四阶段及重配恢复；录像准备按值保存recording_request。没有HTTP/JSON/网络依赖，没有新建相机线程，不拥有或销毁camera资源。
+- 用户确认第一步采用app/control：camera_control最初作为协议模块依赖的业务接口（后按第27节收为App内部接口），camera_controller引用既有camera并在构造线程执行操作。命令覆盖预览/录像四阶段及重配恢复；录像准备按值保存recording_request。没有HTTP/JSON/网络依赖，没有新建相机线程，不拥有或销毁camera资源。
 - submit可由协议线程调用，固定32条等待队列，满时queue_full拒绝且不生成编号；成功返回递增编号仅表示已接收。query返回queued/executing/completed/cancelled，只有completed包含真实camera返回码。等待超时、客户端断开和未查询不会取消命令；调用方不能因超时自动重发有副作用操作。
 - 结果表固定64条槽位，只复用空槽或终态槽位，不覆盖等待或执行项；编号不重用，溢出后拒绝。query空值表示编号无效或终态已过期，不保证无限期查询。编号仅在本controller生命周期内唯一；进程重启后的请求编号不能当作旧请求结果。多种协议共同使用同一个controller实例，不各建一套控制队列。
 - camera增加getStatus及camera_status，公开现有准备/运行/失败标志、清理及恢复状态，查询当前Sensor模式和预览SCL输出。不存在/查询失败时不伪造有效宽高，分别反馈查询状态；这些控制标志不承诺已经验证硬件出帧或录像文件完整。getStatus仍只允许相机控制线程串行调用，不因此宣称camera本身新增任意并发查询能力。
@@ -830,7 +830,7 @@
 - API：GET /api/status取快照；POST /api/commands只接受一个application/x-www-form-urlencoded的operation字段；GET /api/requests/<id>?session=<session>查询结果。请求编号/版本号用JSON字符串避免JavaScript整数精度丢失；输出只含受控字段、数字、布尔及枚举，不把任意输入拼入JSON，不新增通用JSON依赖。
 - 每次Web启动生成新会话字符串，POST须带X-SV-HAL-Session，查询结果须带session，避免重启后旧编号误匹配。页面检测会话变化丢弃旧请求跟踪，提交期间会话变化也不查询新会话中的同号请求。不配置跨域访问。会话用于请求关联及阻止无会话头的浏览器提交，不是用户身份认证；当前是局域网开发调试HTTP入口，没有账号认证和HTTPS。cpp-httplib的Server构造按上游行为忽略进程SIGPIPE，现有SIGINT/SIGTERM处理不变；关闭Web构建不引入该行为。
 - 成功提交202仅表示已接收，队列满429，控制入口关闭503，未知命令/参数400，会话不匹配409，未知或过期结果404；执行失败仍以结果响应中的camera_status反馈，不能将HTTP200理解为硬件操作成功。第一版不接受录像size等额外参数，避免静默忽略业务设置。
-- 一个HTTP任务线程、最多8条等待连接任务，监听线程独立；读写超时2秒、单连接处理一次请求、请求体/URI各1024字节、单行header4096字节。采用poll避免select的FD编号限制；本地socket选项只设置SO_REUSEADDR，不启用上游默认SO_REUSEPORT，避免重复进程分摊同一控制端口。HTTP回调只调用camera_control的submit/query/snapshot，不等相机执行、不直接访问camera/节点。超出连接队列时上游可能直接断开连接，不承诺一定返回429；429专指业务队列满。超时是单次读写等待，不承诺任意慢客户端下固定总停机时长。
+- 一个HTTP任务线程、最多8条等待连接任务，监听线程独立；读写超时2秒、单连接处理一次请求、请求体/URI各1024字节、单行header4096字节。采用poll避免select的FD编号限制；本地socket选项只设置SO_REUSEADDR，不启用上游默认SO_REUSEPORT，避免重复进程分摊同一控制端口。HTTP回调最初只调用camera_control的submit/query/snapshot（现统一经第27节App入口），不等相机执行、不直接访问camera/节点。超出连接队列时上游可能直接断开连接，不承诺一定返回429；429专指业务队列满。超时是单次读写等待，不承诺任意慢客户端下固定总停机时长。
 - stop先关闭Web接收标志并停止监听，再join监听及HTTP任务线程，之后main关闭controller、取消尚未执行命令并清理camera。正常作用域与异常展开均保证Web先析构；Web没有相机所有权。固定版本Server stop仅清运行态socket，本地派生owned_server补充绑定后线程未启动或异常离开的socket清理，监听失败正常返回时避免重复关闭旧fd；不修改上游实现。
 - 新增tests/web_server_test.cpp：真实回环HTTP验证页面/快照、命令映射、提交与结果分离、会话/参数/重复参数/过大请求拒绝、队列满反馈、编号溢出、端口占用、停止重启及会话变化；协议边界用camera_control替身，真实camera命令执行继续由controller/camera生命周期测试覆盖。当前仅静态审查、JS语法检查和git diff --check，未编译、未执行HTTP/C++测试、未上板，不能宣称网页或切换性能已验证。
 
@@ -840,7 +840,7 @@
 - 用户确认分步优化：先补全业务状态/操作可用性，再完善页面布局及交互，最后增加支持列表与参数设置。本轮仅实现第一阶段，并给现有按钮显示禁用原因；未增加录像尺寸选项或改变四阶段控制。
 - HAL pipeline新增只读get_feature_status，返回feature是否存在、准备/运行/失败状态、残留运行申请及清理状态。它只查询既有管理记录，不操作硬件；不存在和准备失败后仍待清理必须区分，不能依据camera的prepared布尔或某个节点引用数猜测所有资源已清理。原sv_element及资源生命周期实现未修改。
 - camera::getStatus合并实际feature记录和既有业务标志，补充preview/recording资源保留、运行申请残留、清理需要及恢复基础条件；失败后prepared=false仍可报告残留资源。运行标志取pipeline管理状态，不承诺硬件出帧；runtime_active表示尚有运行申请，不等同完整功能正常运行。
-- app/control/camera_availability.h根据快照生成每项操作的enabled及availability_reason枚举，不包含HTTP或中文文案。controller::snapshot在锁内生成同一份副本的提示，使提交、执行、自动旋转及关闭后的忙状态立即生效，不仅跟踪当前页面请求。状态查询异常时后续控制线程轮询重新尝试发布，避免永久停留于失败快照。
+- app/control/camera_availability.h根据快照生成每项操作的enabled及availability_reason枚举，不包含HTTP或中文文案。controller::query_status在锁内生成同一份副本的提示，使提交、执行、自动旋转及关闭后的忙状态立即生效，不仅跟踪当前页面请求。状态查询异常时后续控制线程轮询重新尝试发布，避免永久停留于失败快照。
 - 未准备只开放准备；健康已准备未运行开放启动/释放；运行时开放停止，普通释放提示先停止。失败或部分停止时保留停止残留运行申请和释放清理入口；首次录像准备的源恢复快照未处理时，禁止释放预览，并保留释放录像。pipeline任一feature未清理/运行失败都会阻止prepare和start，对预览/录像交叉影响一并提示。重配待恢复、自动调整阻断及无待恢复任务分别处理。
 - 操作提示只是当前状态下可尝试的操作，不是参数校验、平台能力/资源预留或操作成功保证，不代替camera/pipeline执行时检查。submit原语义保持，其他协议可以按需查询提示；不能为了网页按钮禁用改变原接口的幂等和清理语义。
 - /api/status新增operations对象，逐项输出enabled/reason及资源/清理状态。HTTP层只转换业务枚举和固定字段名，Web层将原因翻译为可见中文；禁用原因同时显示在按钮下方及title，其他客户端操作和自动旋转也按服务端提示禁用。
@@ -900,7 +900,7 @@
 - 文件归属：camera_status提供最近候选recording_path、递增recording_sequence及独立的recording_file_created。hal_bitstream_sink新增可选get_created_path；308G原子排他创建成功后才记录实际路径，stop后保留，下一次set_path成功清除。设置候选路径不等于文件已创建，开录失败时禁止删除其他写入者创建的同名文件；不支持实际创建查询的后端不能据候选路径删除文件。删除失败须日志提示具体路径；释放控制权后禁止自动重删旧路径，新测试仅在该遗留路径已不存在时继续。
 - 清理阶段的首次错误必须保留；后续重试仅确认资源释放，不能覆盖写入/同步/关闭错误。清理错误独立汇总，即使最终没有残留也报告failed及非零cleanup_status。task状态passed仅表示所执行接口和管理状态符合预期，不验证图像出帧、画质、实际编码帧或录像内容完整性。
 - Web新增/api/tests/status、/api/tests/start、/api/tests/stop及同源/testing.js。任务提交/停止沿用服务会话头，严格校验表单、范围和任务编号；202仅表示接收，忙/旧任务编号409，参数错误400，未接测试接口503。页面只查询快照及提交意图，不执行测试步骤；重连读取当前任务，超时/断网不自动重发，普通控制被服务端使用权保护，任务停止入口不受普通相机忙状态限制。
-- CMake新增独立sv_hal_testing静态目标；Web只借用可选test_control指针，关闭Web仍可由其他协议接入执行器，SDK Make沿用app递归源码收集。新增tests/test_runner_test.cpp、tests/test_page_test.js，扩展controller/availability/camera生命周期/HTTP/raw文件用例；覆盖控制竞争、录制中拒绝、停止等待、超时、状态不符、空间/文件限制、创建归属、首次清理错误及断线/服务会话变化。
+- CMake新增独立sv_hal_testing静态目标；Web最初只借用可选test_control指针（现按第27节经App入口提交测试命令），关闭Web仍可由其他协议接入执行器，SDK Make沿用app递归源码收集。新增tests/test_runner_test.cpp、tests/test_page_test.js，扩展controller/availability/camera生命周期/HTTP/raw文件用例；覆盖控制竞争、录制中拒绝、停止等待、超时、状态不符、空间/文件限制、创建归属、首次清理错误及断线/服务会话变化。
 - 本轮原相机页与测试中心Node行为测试、页面JS语法、HTML/构建源文件静态核对及git diff --check通过；已做独立代码审查并修正归属与清理汇总问题。按全局规则未编译、未执行C++/HTTP测试、未上板，不将前端测试及静态审查写成板端功能已通过。
 
 
@@ -933,3 +933,38 @@
 - 日志任务2、种子58、算法2：动作140在无预览时模拟竖屏，只改方向来源，Sensor仍3840x2160；动作141启动横向录像；动作142准备预览要求竖向源，camera按原保护返回WOULD_BLOCK(-5)，任务完成141步后失败，清理成功。属于已知业务冲突未被Monkey候选过滤，不修改camera录制保护、不统一忽略忙错误。
 - 测试动作eligible仅在prepare_preview、已有模拟方向且录像运行/残留运行申请时核对实际Sensor比例：0/180对应9:16，90/270对应16:9。比例冲突、查询失败或尺寸不可用时排除；同方向仍允许，录像停止后仍允许预览优先切源，无模拟方向沿用原规则。当前比例遵循已有自适应Sensor选择规则，不把其他硬件错误伪装成成功。
 - 修改app/testing/test_actions.cpp/.h、tests/test_runner_test.cpp及本规则。候选规则变化升级算法版本3；旧种子跨版本不保证相同动作序列。新增冲突/同向、两方向、查询失败、残留运行及停止后可选用例；按规则未编译、未执行C++或上板，运行前端回归及静态差异检查。
+
+## 26. 独立云台能力与首版智云接入（2026-12-17）
+
+### 26.1 已确认的设计约束
+
+- 云台是独立设备能力，与camera并列；`hal::gimbal_hal`不继承视频节点、不加入pipeline。`node_factory::create_gimbal()`为可选创建入口，无实现的平台返回空。通用app/HAL不包含智云或308G类型，Web不访问串口和BSP。
+- 首版支持通信初始化/释放、能力及状态查询、电机使能、三轴速度、停止手动移动和回中。物理供电与协议电机使能分离；初始化不自动开启电机，释放不自动折叠或物理断电。设备供电须在外部准备就绪；不移植PocketManager的折叠、追踪、轨迹、全景等业务。
+- 速度为归一化[-1,1]，不宣称度/秒。App将摇杆三轴输入乘以速度比例；智云适配层沿用绝对值小于0.1时发送零速的行为，通过能力信息告知最小有效输入；不自动放大小输入。正负沿参考协议轴方向，上板核对实际安装方向。
+- 按住持续续期，松手立即请求停止；默认100ms更新、500ms未续期即使输入失效并请求停止，参数集中于`gimbal_timing`。500ms不等于机械停止上限：停止不能强行打断在途串口事务，网络和线程调度也不是硬实时。
+- 控制凭据及递增序号防止旧输入续期；松手只撤销对应凭据，全局停止可撤销当前控制者。停止优先于待执行的离散命令，撤销旧移动输入，后续新控制凭据不接受旧输入。网页失焦、隐藏和离开页面尽力归还，板端超时不依赖页面继续运行。
+- 云台通信由独立工作线程串行执行，HTTP/主线程只提交命令或读取快照，不等待云台串口。最新速度覆盖旧输入，不堆积速度指令；离散请求只保留一个待执行项，忙时明确拒绝。已接收与执行完成分开显示；只保留最近完成/取消标识，不承诺长期请求历史。
+- 三轴发送不是原子事务；部分失败后尽力三轴零速。协议应答不等于机械静止，回中应答不等于回中完成，零速也不保证取消云台内部其他自动动作。通信故障必须报告停止未确认，不能伪造已经停止。
+
+### 26.2 当前实现及验证边界
+
+- `app/gimbal/gimbal_control.h`最初作为前端控制边界；用户随后确认按第27节将其收为App内部接口，前端统一提交App命令；`gimbal_controller.*`维护控制权、输入有效期、线程与结果。Web新增独立`/gimbal`页面及`/api/gimbal/status`、`/api/gimbal/control`，沿用HTTP会话和大小限制，只依赖通用控制接口；关闭Web构建不影响云台模块。现有camera Monkey不自动加入真实机械运动。
+- `hal_adaptor/zhiyun/zhiyun_gimbal.*`实现HAL并保护内部并发；`bsp/308g/gimbal/zhiyun_protocol.*`、`zhiyun_serial.*`独立维护协议与Linux串口。参考来源为`sv_stream_demo/gimbal/gimbal_controller.{h,cpp}`及PocketManager的初始化/速度调用，未包含或链接参考应用源码，未修改公共sv_element。
+- 308G工厂默认`/dev/ttyS2`、921600波特率，可用`SV_HAL_GIMBAL_DEVICE`覆盖路径。串口使用协作式独占锁，同进程的不同本地实例也不能重复占用；不保证阻止不遵守锁约定的其他程序。不要同时启动原camera进程控制同一串口。
+- 一次收发共享steady_clock截止时间，默认100ms；检查14字节帧头、长度、命令及CRC，不照搬参考实现逐字节重新计时。无可靠事务序号，超时/异常后锁住后续事务，只尽力发送三轴零速但不信任回包。恢复须显式释放、检查设备并重新初始化；初始化成功后由app先清零旧手动速度，不自动恢复摇杆输入。缓存状态不等于实时测量，可显式刷新电机/错误状态。
+- CMake与SDK mk纳入源码；C++测试覆盖协议CRC/速度、伪终端通信/总超时锁定、真实适配层初始化及三轴部分失败后的紧急清零、控制权/有效期/在途停止/关闭竞争、HTTP参数边界，页面Node测试覆盖申请未完成即松手、动态调速及停止未确认禁用。按用户规则未编译、未执行C++/HTTP测试、未上板；Node通过及静态检查不代表硬件协议、安装方向或机械停止效果已验证。
+
+
+## 27. 统一App命令入口（2026-12-17）
+
+- 用户确认：Web应发送协议通知App，由App业务函数控制gimbal对象，不能向Web注入gimbal专用控制接口。该规则替代此前第24～26节前端分别借用camera_control/test_control/gimbal_control的入口设计；页面合并单独处理，本轮不修改页面布局。
+- `application_control.h`定义协议无关的App命令、接收结果及状态/结果查询接口；相机、测试和云台命令通过类型明确的submit入口提交。Web只持有`application_control&`，不持有或取得camera、test_runner、gimbal控制接口和HAL对象；不包含具体controller或平台实现。HTTP仍负责URL/表单解析、会话/参数校验及响应编码，不解释硬件协议。
+- `application_controller.*`是App组合与业务入口：借用现有相机/测试调度器，私有持有云台控制器，提供初始化、释放、电机使能、回中、停止、刷新、申请控制权、摇杆更新及归还控制权等具名业务函数。云台命令参数由App转换为内部调用；`gimbal_types.h`单独保存共享数据类型，不向Web暴露云台控制对象。
+- App生命周期锁只保护接收开关和在途请求计数，不跨相机/测试/云台业务调用持锁；慢SD卡上的测试文件操作不能阻塞云台提交。关闭时先拒绝新请求并停云台，再等待此前接收的提交结束；借用对象仍由调用者保证寿命。App提交只进行短时状态保护、排队或输入更新，不在HTTP线程或相机主线程等待串口；相机硬件执行仍由主线程process_one，测试由主线程tick，云台通信仍由独立线程负责。App不新建一个阻塞全部功能的硬件调度队列，也不改变100ms输入更新、500ms有效期、旧凭据失效或停止优先处理规则。
+- 各模块编号保持原有作用域；App返回接收结果不代表异步硬件完成。相机经query_camera_command_result查结果，云台经gimbal_status查最近完成标识，测试经testing_status查任务；不将不同模块请求号混用。HTTP地址、会话字段和正常页面命令载荷保持兼容；无云台的平台状态明确supported=false，操作返回不支持。
+- main先构造camera/controller及test_runner，再构造application_controller，最后启动Web。退出先stop Web并等待回调退出，沿用原测试清理，再关闭App云台线程，最后close相机controller并清理camera；App不能替代原相机/测试资源清理。借用对象须覆盖App寿命。关闭Web构建后App命令及业务对象仍可供其他前端使用，移除Web无需修改云台业务。
+- 新增application_controller_test，通过App接口配合真实云台控制器和HAL替身验证命令分发、结果查询、速度换算、松手/旧凭据拒绝、慢测试调用与云台停止隔离、异常展开/在途关闭等待、关闭拒绝及无设备能力；HTTP测试改为仅注入App接口替身。按用户规则未编译、未运行C++/HTTP或上板，静态检查和页面Node验证不等同硬件验证。
+
+- App状态查询接口统一使用query_camera_status、query_gimbal_status、query_test_status命名，明确表示查询状态；避免在相机业务接口中用snapshot表达状态查询而与拍照混淆。本次仅调整接口和调用名称，不修改状态数据类型、HTTP路径或运行行为。
+
+- 相机内部camera_control及camera_controller的状态查询统一使用query_status()，App入口query_camera_status()向下调用它；同步测试执行器、接口替身和生命周期用例。状态结构camera_control_snapshot及内部缓存变量保持不变，本轮不改云台模块的同名方法。

@@ -84,7 +84,7 @@ test_submission test_runner::start_test(const test_config& config)
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_job.active) { return {test_submission_status::busy, m_job.id}; }
     if (!m_next_id) { return {test_submission_status::unavailable, 0}; }
-    if (config.selected == test_case::rotation_cycle && !m_control.snapshot().camera.orientation_test_supported) {
+    if (config.selected == test_case::rotation_cycle && !m_control.query_status().camera.orientation_test_supported) {
         return {test_submission_status::unavailable, 0};
     }
     const auto token = m_control.acquire_session();
@@ -188,7 +188,7 @@ void test_runner::record_step(int status, clock::time_point now)
         entry.random_state = m_selector.state();
         entry.forced = m_forced;
         entry.before_state = describe_test_state(m_before);
-        entry.after_state = describe_test_state(m_control.snapshot());
+        entry.after_state = describe_test_state(m_control.query_status());
     }
     if (m_job.recent_steps.size() == kRecentStepCapacity) { m_job.recent_steps.pop_front(); }
     m_job.recent_steps.push_back(entry);
@@ -208,7 +208,7 @@ void test_runner::record_step(int status, clock::time_point now)
 
 void test_runner::finish(clock::time_point now)
 {
-    const auto snapshot = m_control.snapshot();
+    const auto snapshot = m_control.query_status();
     const bool files_removed = erase_recording(snapshot);
     const bool resources_released = released(snapshot);
     m_job.cleanup_status = files_removed && resources_released ? m_cleanup_error : hal::CONTROL_INVALID_STATE;
@@ -235,7 +235,7 @@ void test_runner::finish(clock::time_point now)
 bool test_runner::choose_monkey_action(clock::time_point now)
 {
     if (m_job.completed_operations >= m_job.config.operations) { begin_cleanup(); return true; }
-    const auto state = m_control.snapshot();
+    const auto state = m_control.query_status();
     if (!healthy_test_state(state)) {
         fail("monkey_state_unavailable", hal::CONTROL_INVALID_STATE); begin_cleanup(); return false;
     }
@@ -260,7 +260,7 @@ void test_runner::tick(clock::time_point now)
         const auto result = m_control.query(m_pending);
         if (now - m_submitted >= kStepTimeout) { fail("step_timeout", hal::CONTROL_WOULD_BLOCK); }
         if (result && (result->state == request_state::queued || result->state == request_state::executing)) { return; }
-        const auto snapshot = m_control.snapshot();
+        const auto snapshot = m_control.query_status();
         if (!result && (snapshot.active_request || snapshot.pending_requests)) { return; }
         int status = result && result->state == request_state::completed && result->camera_status
             ? *result->camera_status : hal::CONTROL_INVALID_STATE;
@@ -310,7 +310,7 @@ void test_runner::tick(clock::time_point now)
     if (m_index == m_script.size()) {
         if (m_cleaning) { finish(now); return; }
         if (m_preparing) {
-            if (!released(m_control.snapshot())) { fail("initial_cleanup_failed", hal::CONTROL_INVALID_STATE); begin_cleanup(); }
+            if (!released(m_control.query_status())) { fail("initial_cleanup_failed", hal::CONTROL_INVALID_STATE); begin_cleanup(); }
             else {
                 m_preparing = false;
                 m_job.state = test_state::running;
@@ -322,7 +322,7 @@ void test_runner::tick(clock::time_point now)
         } else if (m_job.config.selected == test_case::monkey) {
             if (!choose_monkey_action(now)) { return; }
         } else {
-            if (!released(m_control.snapshot()) || !erase_recording(m_control.snapshot())) {
+            if (!released(m_control.query_status()) || !erase_recording(m_control.query_status())) {
                 fail("round_cleanup_failed", hal::CONTROL_INVALID_STATE); begin_cleanup();
             } else {
                 ++m_job.completed_rounds;
@@ -339,10 +339,10 @@ void test_runner::tick(clock::time_point now)
     if (!action) { fail("monkey_no_action", hal::CONTROL_INVALID_STATE); begin_cleanup(); return; }
     const auto command = action->command(m_job.config);
     if (command.operation != m_operation) { fail("command_rejected", hal::CONTROL_INVALID_STATE); begin_cleanup(); return; }
-    m_before = m_control.snapshot();
+    m_before = m_control.query_status();
     // 清理阶段不算随机动作，也不继承上一条强制停止标记。
     if (m_preparing || m_cleaning) { m_forced = false; }
-    m_previous_recording_sequence = m_control.snapshot().camera.recording_sequence;
+    m_previous_recording_sequence = m_control.query_status().camera.recording_sequence;
     const auto submitted = m_control.submit_session(m_token, command);
     if (submitted.status != submission_status::accepted) {
         fail("command_rejected", hal::CONTROL_INVALID_STATE);

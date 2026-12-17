@@ -1,4 +1,6 @@
 #include "sigma_308_factory.h"
+#include "hal_adaptor/zhiyun/zhiyun_gimbal.h"
+#include <cstdlib>
 #include "bsp/308g/screen_orientation.h"
 #include "sigma_308_sensor.h"
 #include "sigma_308_isp.h"
@@ -14,6 +16,13 @@ namespace hal_adaptor {
 std::unique_ptr<hal::pipeline_backend> sigma_308_factory::create_pipeline_backend()
 {
     return std::make_unique<sigma_308_pipeline_backend>();
+}
+
+std::unique_ptr<hal::gimbal_hal> sigma_308_factory::create_gimbal()
+{
+    // 参考PocketManager的308G接线：ttyS2、921600。路径只在平台层选择。
+    const auto* path = std::getenv("SV_HAL_GIMBAL_DEVICE");
+    return std::make_unique<zhiyun_gimbal>(path && *path ? path : "/dev/ttyS2");
 }
 
 sigma_308_factory::sigma_308_factory() = default;

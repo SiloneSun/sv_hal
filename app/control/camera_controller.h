@@ -20,7 +20,7 @@ public:
     camera_controller& operator=(const camera_controller&) = delete;
     submission submit(const camera_command& command) override;
     std::optional<camera_result> query(std::uint64_t id) const override;
-    camera_control_snapshot snapshot() const override;
+    camera_control_snapshot query_status() const override;
     std::optional<std::uint64_t> acquire_session() override;
     submission submit_session(std::uint64_t token, const camera_command& command) override;
     bool release_session(std::uint64_t token) override;
