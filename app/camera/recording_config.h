@@ -2,6 +2,8 @@
 #define SX_APP_RECORDING_CONFIG_H
 
 #include "hal/hal_venc.h"
+#include "hal/hal_sensor.h"
+#include <vector>
 
 namespace sx_app {
 
@@ -33,6 +35,18 @@ struct recording_request {
         0, // bit/s；推荐模式取表内值，显式模式必须提供非零值。
         30
     };
+};
+
+// 能力查询只指定编码与帧率，不以用户草稿尺寸缩小列表。
+struct recording_capability_query {
+    hal::video_codec codec{hal::video_codec::H264};
+    std::uint32_t fps_num{30};
+    std::uint32_t fps_den{1};
+};
+struct recording_capabilities {
+    recording_capability_query query;
+    hal::sensor_mode sensor; // 查询时实际模式；不是ROI尺寸或未来承诺。
+    std::vector<hal::venc_profile> profiles; // 推荐码率单位bit/s。
 };
 
 struct resolved_recording_config {

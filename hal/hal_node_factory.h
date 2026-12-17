@@ -5,6 +5,7 @@
 #include "hal_node_identity.h"
 #include "hal_base_node.h"
 #include "hal_pipeline_backend.h"
+#include "hal_orientation_test.h"
 
 namespace hal {
 
@@ -20,6 +21,8 @@ public:
     // 创建入口统一再次校验支持情况；成功返回未初始化的新实例。
     // 失败时 value 为空；资源冲突仍可在平台申请资源的 init 阶段返回。
     node_creation_result create_hal_adaptor(HW_TYPE type, node_id id);
+    // 可选测试接口借用指针，寿命由factory保证；无实现的平台明确不可用。
+    virtual orientation_test_control* get_orientation_test_control() { return nullptr; }
     // 默认不需要平台 backend；test/hisi 等工厂无需覆盖。
     virtual std::unique_ptr<pipeline_backend> create_pipeline_backend()
     { return nullptr; }

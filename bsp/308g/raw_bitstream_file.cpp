@@ -15,9 +15,22 @@ bool raw_bitstream_file::set_path(const std::string& path)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_fd >= 0 || m_cleanup_retry_required || path.empty() ||
-        path.find('\0') != std::string::npos) { return false; }
+        path.find('\0') != std::string::npos) {
+        // 状态由当前锁保护；仅失败时记录，不读取或修改文件内容。
+        SV_LOG_ERROR("bsp.bitstream", "308G raw file set_path rejected: fd=%d cleanup_retry=%d accepting=%d incomplete=%d created=%d empty=%d embedded_nul=%d old_path=%s",
+                     m_fd, m_cleanup_retry_required, m_accepting, m_incomplete, m_created,
+                     path.empty(), path.find('\0') != std::string::npos, m_path.c_str());
+        return false;
+    }
     m_path = path;
+    m_created = false;
     return true;
+}
+
+std::string raw_bitstream_file::created_path() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_created ? m_path : std::string{};
 }
 
 bool raw_bitstream_file::start()
@@ -31,6 +44,7 @@ bool raw_bitstream_file::start()
         return false;
     }
     m_fd = fd;
+    m_created = true;
     m_accepting = true;
     m_incomplete = false;
     return true;

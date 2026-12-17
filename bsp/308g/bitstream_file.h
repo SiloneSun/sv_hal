@@ -13,6 +13,7 @@ public:
     ~bitstream_file() override;
     bool set_path(const std::string& path);
     bool start() override;
+    std::string created_path() const { return m_file.created_path(); }
     bool stop() override;
 protected:
     bool can_connected(std::shared_ptr<sv::sv_port_out> upstream,

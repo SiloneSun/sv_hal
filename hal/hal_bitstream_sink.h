@@ -14,6 +14,10 @@ public:
     // set_path 不创建文件；start 排他创建新文件，不覆盖/追加已有文件。
     // 创建失败必须返回错误，不能仅依赖 app 的存在性检查避免覆盖。
     virtual std::int32_t set_path(const std::string& path) = 0;
+    // 可选的实际文件创建查询：成功返回时空路径表示本次set_path后尚未创建文件。
+    // 必须在排他创建真正成功后记录，stop后保留，下一次set_path成功时清除。
+    // start后续失败但已创建文件时仍须可查；不支持时调用方不能据候选路径删除文件。
+    virtual std::int32_t get_created_path(std::string&) const { return CONTROL_UNSUPPORTED; }
     // pipeline 先停止上游 VENC，确认不再交付码流，再调用本节点 stop。
     // stop 关闭接收入口，等待已接受的数据写完，再关闭文件；
     // 无论同步写入或内部异步队列，成功返回后均不得再使用本次文件。

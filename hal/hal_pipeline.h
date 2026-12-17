@@ -138,6 +138,16 @@ public:
     std::int8_t retry_reconfiguration();
     std::int8_t reconfiguration_status() const;
     std::size_t node_running_count(const std::string& name) const;
+    // 只读管理状态快照，不查询硬件；exists用于区分无申请与失败后仍待清理。
+    struct feature_status {
+        bool exists = false;
+        bool prepared = false;
+        bool running = false;
+        bool runtime_failed = false;
+        bool runtime_active = false;
+        std::int8_t cleanup_status = CONTROL_OK;
+    };
+    feature_status get_feature_status(const std::string& feature) const;
     std::int8_t feature_cleanup_status(const std::string& feature) const;
     std::size_t node_reference_count(const std::string& name) const;
     std::size_t connection_reference_count(const std::string& upstream, std::uint32_t output,

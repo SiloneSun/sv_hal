@@ -1,4 +1,5 @@
 #include "sigma_308_bitstream_sink.h"
+#include "utils/logging.h"
 #include "bsp/308g/bitstream_file.h"
 #include <atomic>
 #include <utility>
@@ -13,11 +14,30 @@ sigma_308_bitstream_sink::~sigma_308_bitstream_sink()
 
 std::int32_t sigma_308_bitstream_sink::set_path(const std::string& path)
 {
-    if (path.empty() || path.find('\0') != std::string::npos) { return hal::CONTROL_INVALID_ARGUMENT; }
-    if (m_active) { return hal::CONTROL_INVALID_STATE; }
+    if (path.empty() || path.find('\0') != std::string::npos) {
+        SV_LOG_ERROR("adaptor.bitstream", "308G sink set_path rejected: reason=invalid_path empty=%d embedded_nul=%d",
+                     path.empty(), path.find('\0') != std::string::npos);
+        return hal::CONTROL_INVALID_ARGUMENT;
+    }
+    if (m_active) {
+        SV_LOG_ERROR("adaptor.bitstream", "308G sink set_path rejected: reason=active active=%d bsp_present=%d old_path=%s new_path=%s",
+                     m_active, static_cast<bool>(m_bsp), m_path.c_str(), path.c_str());
+        return hal::CONTROL_INVALID_STATE;
+    }
     auto saved = path;
-    if (m_bsp && !m_bsp->set_path(path)) { return hal::CONTROL_INVALID_STATE; }
+    if (m_bsp && !m_bsp->set_path(path)) {
+        SV_LOG_ERROR("adaptor.bitstream", "308G sink set_path rejected: reason=bsp_rejected active=%d old_path=%s new_path=%s",
+                     m_active, m_path.c_str(), path.c_str());
+        return hal::CONTROL_INVALID_STATE;
+    }
     m_path.swap(saved);
+    return hal::CONTROL_OK;
+}
+
+std::int32_t sigma_308_bitstream_sink::get_created_path(std::string& path) const
+{
+    if (!m_bsp) { return hal::CONTROL_INVALID_STATE; }
+    path = m_bsp->created_path();
     return hal::CONTROL_OK;
 }
 

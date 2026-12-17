@@ -63,6 +63,40 @@ public:
     std::int8_t stop_node(hal::node& value) override { ++stops; return value.stop(); }
 };
 
+void check_feature_status()
+{
+    std::vector<std::string> events;
+    hal::pipeline pipe;
+    check(pipe.init() == 0, "status pipeline init");
+    check(!pipe.get_feature_status("preview").exists, "absent feature has no resources");
+    auto value = std::make_shared<probe>("status", events);
+    value->fail_init = true;
+    value->fail_deinit = true;
+    const auto prepare = [&value](hal::pipeline::resource_request& request) {
+        return request.acquire_node("status", [&value] { return value; });
+    };
+    check(pipe.prepare_feature("preview", prepare) != 0, "prepare and rollback fail");
+    auto status = pipe.get_feature_status("preview");
+    check(status.exists && !status.prepared && status.cleanup_status != 0,
+          "failed prepare still reports retained cleanup record");
+    value->fail_init = false;
+    value->fail_deinit = false;
+    check(pipe.release_feature("preview") == 0, "release retained failed init");
+    check(!pipe.get_feature_status("preview").exists, "cleaned feature has no record");
+    check(pipe.prepare_feature("preview", prepare) == 0, "prepare after failed init cleanup");
+    value->fail_start = true;
+    value->fail_stop = true;
+    check(pipe.start_feature("preview") != 0, "start and stop rollback fail");
+    status = pipe.get_feature_status("preview");
+    check(status.exists && status.prepared && !status.running && status.runtime_failed && status.runtime_active,
+          "partial start has active runtime refs and failure state");
+    value->fail_start = false;
+    value->fail_stop = false;
+    check(pipe.release_feature("preview") == 0, "cleanup partial start");
+    check(!pipe.get_feature_status("preview").exists, "feature record removed only after cleanup");
+    return;
+}
+
 void check_dynamic_branch()
 {
     std::vector<std::string> events;
@@ -146,6 +180,7 @@ void check_dynamic_branch()
 
 int main()
 {
+    check_feature_status();
     check_dynamic_branch();
     std::vector<std::string> events;
     hal::pipeline pipe;

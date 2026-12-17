@@ -3,10 +3,16 @@
 #include <cctype>
 #include <cstddef>
 #include <fcntl.h>
+#include <mutex>
+#include <optional>
 #include <unistd.h>
 
 namespace bsp_308g {
 namespace {
+
+std::mutex orientation_mutex;
+bool test_enabled = false;
+std::optional<screen_orientation> test_orientation;
 
 // 驱动正常输出仅一个状态字符和换行；限制异常内容的读取长度。
 constexpr std::size_t kMaxStateTextLength = 32;
@@ -27,8 +33,33 @@ bool parse_orientation(const char* text, std::size_t length, screen_orientation&
 
 }
 
+void set_screen_orientation_test(bool enabled)
+{
+    std::lock_guard<std::mutex> lock(orientation_mutex);
+    if (!enabled || !test_enabled) { test_orientation.reset(); }
+    test_enabled = enabled;
+    return;
+}
+bool set_test_screen_orientation(screen_orientation orientation)
+{
+    if (orientation != screen_orientation::portrait && orientation != screen_orientation::landscape) { return false; }
+    std::lock_guard<std::mutex> lock(orientation_mutex);
+    if (!test_enabled) { return false; }
+    test_orientation = orientation;
+    return true;
+}
+
 orientation_query_result query_screen_orientation(screen_orientation& orientation, const char* path)
 {
+    {
+        std::lock_guard<std::mutex> lock(orientation_mutex);
+        if (test_enabled) {
+            if (!test_orientation) { return orientation_query_result::failed; }
+            orientation = *test_orientation;
+            return orientation_query_result::ok;
+        }
+    }
+    // 真实I/O不持锁；与切换竞争的查询按进入时选择的来源完成，调用者下一次读取会见新状态。
     if (!path || !*path) { return orientation_query_result::failed; }
     int fd;
     do { fd = ::open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);

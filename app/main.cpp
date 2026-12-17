@@ -1,10 +1,19 @@
+#include "app/testing/test_runner.h"
 #include "camera/camera.h"
+#include "control/camera_controller.h"
 #include "hal/hal_node_factory.h"
 #include "utils/logging.h"
 #include <chrono>
 #include <csignal>
 #include <exception>
 #include <thread>
+#ifdef SV_HAL_ENABLE_WEB
+#include "web/web_server.h"
+#include <charconv>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#endif
 
 namespace {
 
@@ -29,6 +38,25 @@ int register_exit_signals()
     }
     return 0;
 }
+
+#ifdef SV_HAL_ENABLE_WEB
+std::optional<sx_app::web_config> web_configuration()
+{
+    sx_app::web_config config;
+    if (const auto* address = std::getenv("SV_HAL_WEB_BIND")) {
+        config.bind_address = address;
+        if (config.bind_address.empty()) { return std::nullopt; }
+    }
+    if (const auto* text = std::getenv("SV_HAL_WEB_PORT")) {
+        const auto end = text + std::strlen(text);
+        const auto parsed = std::from_chars(text, end, config.port);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || config.port <= 0 || config.port > 65535) {
+            return std::nullopt;
+        }
+    }
+    return config;
+}
+#endif
 
 int run_camera_application()
 {
@@ -61,15 +89,43 @@ int run_camera_application()
     //     result = camera.startRecording();
     //     if (result != 0) { SV_LOG_ERROR("main", "Recording start failed, status=%d", result); }
     // }
+    // 先保留原启动流程，再把运行期控制交给同线程controller。
+    sx_app::camera_controller controller(camera, factory->get_orientation_test_control());
+    sx_app::test_recording_files test_files;
+    sx_app::test_runner tests(controller, test_files);
+#ifdef SV_HAL_ENABLE_WEB
+    sx_app::web_server web(controller, &tests);
+    if (result == 0 && !exit_requested) {
+        const auto config = web_configuration();
+        if (!config || !web.start(*config)) {
+            SV_LOG_ERROR("main", "Web control unavailable; camera continues running");
+        }
+    }
+#endif
     if (result == 0 && !exit_requested) {
         SV_LOG_INFO("main", "Camera running; send SIGINT or SIGTERM to stop");
         while (!exit_requested) {
             // 轮询与 camera 启停均在主线程串行执行；读取异常不终止录像。
-            camera.pollDisplayRotation();
+            tests.tick();
+            controller.process_one();
+            controller.poll_display_rotation();
             std::this_thread::sleep_for(kDisplayPollInterval);
         }
     }
 
+#ifdef SV_HAL_ENABLE_WEB
+    web.stop(); // 先停止接收并等待HTTP回调退出，再取消未执行命令及清理相机。
+#endif
+    // Web停止后不再产生任务。测试先结束当前步骤并清理，再关闭控制队列。
+    const auto active_test = tests.test_status();
+    if (active_test.active) {
+        tests.stop_test(active_test.id);
+        while (tests.test_status().active) {
+            tests.tick();
+            controller.process_one();
+        }
+    }
+    controller.close();
     // 初始化或启动部分失败时也尝试清理；分别检查，避免短路跳过 deinit。
     const int stop_status = camera.stop();
     if (stop_status != 0) {

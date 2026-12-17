@@ -354,6 +354,16 @@ std::int8_t pipeline::release_feature_inner(const std::string& feature)
     return CONTROL_OK;
 }
 
+pipeline::feature_status pipeline::get_feature_status(const std::string& feature) const
+{
+    std::lock_guard<std::mutex> lock(m_state_mutex);
+    const auto found = m_features.find(feature);
+    if (found == m_features.end()) { return {}; }
+    const auto& value = found->second;
+    return {true, value.prepared, value.running, value.runtime_failed,
+            !value.running_nodes.empty(), value.cleanup_status};
+}
+
 std::int8_t pipeline::feature_cleanup_status(const std::string& feature) const
 {
     std::lock_guard<std::mutex> lock(m_state_mutex);
