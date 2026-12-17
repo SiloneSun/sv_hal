@@ -13,12 +13,14 @@ public:
     ~raw_bitstream_file();
     bool set_path(const std::string& path);
     bool start();
+    std::string created_path() const;
     bool append(const void* data, std::size_t size);
     // 首次反馈写入/同步/关闭错误；再次调用只完成清理确认，不抹去此前错误日志。
     bool stop();
 private:
     void record_error(const char* operation, int error);
-    std::mutex m_mutex;
+    mutable std::mutex m_mutex;
+    bool m_created = false;
     std::string m_path;
     int m_fd = -1;
     bool m_accepting = false;

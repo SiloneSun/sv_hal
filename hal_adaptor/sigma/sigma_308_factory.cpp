@@ -1,4 +1,5 @@
 #include "sigma_308_factory.h"
+#include "bsp/308g/screen_orientation.h"
 #include "sigma_308_sensor.h"
 #include "sigma_308_isp.h"
 #include "sigma_308_scl.h"
@@ -16,7 +17,21 @@ std::unique_ptr<hal::pipeline_backend> sigma_308_factory::create_pipeline_backen
 }
 
 sigma_308_factory::sigma_308_factory() = default;
-sigma_308_factory::~sigma_308_factory() = default;
+sigma_308_factory::~sigma_308_factory() { bsp_308g::set_screen_orientation_test(false); }
+int sigma_308_factory::set_test_enabled(bool enabled)
+{
+    bsp_308g::set_screen_orientation_test(enabled);
+    return hal::CONTROL_OK;
+}
+int sigma_308_factory::set_test_rotation(hal::display_rotation rotation)
+{
+    if (rotation != hal::display_rotation::ROTATION_0 && rotation != hal::display_rotation::ROTATION_90) {
+        return hal::CONTROL_UNSUPPORTED;
+    }
+    return bsp_308g::set_test_screen_orientation(rotation == hal::display_rotation::ROTATION_0
+        ? bsp_308g::screen_orientation::portrait : bsp_308g::screen_orientation::landscape)
+        ? hal::CONTROL_OK : hal::CONTROL_INVALID_STATE;
+}
 
 std::int32_t sigma_308_factory::query_node_support(hal::HW_TYPE type, hal::node_id id) const
 {

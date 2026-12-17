@@ -32,16 +32,21 @@ int main()
         check(!file.start());
         check(!file.set_path("") && !file.set_path(std::string("a\0b", 3)));
         check(file.set_path(path));
+        check(file.created_path().empty());
         check(::access(path.c_str(), F_OK) != 0); // set_path 不创建文件。
         check(file.start());
+        check(file.created_path() == path);
         check(!file.set_path(next) && !file.start());
         const std::string bytes("\0\0\0\1\x67\0\xff", 7);
         check(file.append(bytes.data(), bytes.size()));
         check(file.stop() && file.stop());
-        check(read_file(path) == bytes);
+        check(read_file(path) == bytes && file.created_path() == path);
         check(!file.start()); // 已有文件不可覆盖。
         check(read_file(path) == bytes);
-        check(file.set_path(next) && file.start());
+        // 独立写入者竞争同名路径，排他创建失败绝不能报告文件由本节点创建。
+        bsp_308g::raw_bitstream_file competitor;
+        check(competitor.set_path(path) && !competitor.start() && competitor.created_path().empty());
+        check(file.set_path(next) && file.created_path().empty() && file.start());
         check(file.append(bytes.data(), bytes.size()) && file.stop());
         check(read_file(next) == bytes);
         check(file.set_path(std::string(directory) + "/missing/file") && !file.start());

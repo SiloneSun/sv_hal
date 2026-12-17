@@ -13,6 +13,7 @@ public:
     sigma_308_bitstream_sink() : hal_bitstream_sink(1, 0) {}
     ~sigma_308_bitstream_sink() override;
     std::int32_t set_path(const std::string& path) override;
+    std::int32_t get_created_path(std::string& path) const override;
     std::int8_t init() override;
     std::int8_t deinit() override;
     std::int8_t start() override;

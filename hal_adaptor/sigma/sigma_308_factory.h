@@ -5,8 +5,11 @@
 
 namespace hal_adaptor {
 
-class sigma_308_factory : public hal::node_factory {
+class sigma_308_factory : public hal::node_factory, private hal::orientation_test_control {
 public:
+    hal::orientation_test_control* get_orientation_test_control() override { return this; }
+    int set_test_enabled(bool enabled) override;
+    int set_test_rotation(hal::display_rotation rotation) override;
     std::unique_ptr<hal::pipeline_backend> create_pipeline_backend() override;
     sigma_308_factory();
     ~sigma_308_factory() override;

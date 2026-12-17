@@ -1,4 +1,5 @@
 #include "app/camera/camera.h"
+#include "app/control/camera_controller.h"
 #include "app/camera/sensor_mode_selection.h"
 #include "hal/hal_node_factory.h"
 #include "hal/hal_linux_fb.h"
@@ -60,8 +61,9 @@ public:
     explicit camera_sensor(std::vector<std::string>& events) : hal_sensor(0, 1), m_events(events) {}
     std::int32_t get_supported_modes(std::vector<hal::sensor_mode>& modes) const override
     { modes = {{1920, 1080, 30, 1}, {3840, 2160, 30, 1}, {1728, 3072, 30, 1}}; return 0; }
+    unsigned mode_changes = 0;
     std::int32_t set_mode(const hal::sensor_mode& mode) override
-    { m_mode = mode; return 0; }
+    { ++mode_changes; m_mode = mode; return 0; }
     std::int32_t get_mode(hal::sensor_mode& mode) const override { mode = m_mode; return 0; }
     std::int32_t set_exposure(std::uint32_t) override { return hal::CONTROL_UNSUPPORTED; }
     std::int32_t get_exposure(std::uint32_t&) override { return hal::CONTROL_UNSUPPORTED; }
@@ -86,6 +88,7 @@ private:
 class camera_fb final : public hal::hal_linux_fb {
 public:
     mutable unsigned rotation_queries = 0;
+    bool change_rotation_on_confirmation = false;
     std::int32_t rotation_status = hal::CONTROL_UNSUPPORTED;
     hal::display_rotation rotation = hal::display_rotation::ROTATION_0;
     std::int32_t size_status = hal::CONTROL_UNSUPPORTED;
@@ -96,17 +99,20 @@ public:
     }
     std::int32_t get_rotation(hal::display_rotation& value) const override {
         ++rotation_queries;
-        if (rotation_status == hal::CONTROL_OK) { value = rotation; }
+        if (rotation_status == hal::CONTROL_OK) {
+            value = change_rotation_on_confirmation && rotation_queries > 1
+                ? hal::display_rotation::ROTATION_0 : rotation;
+        }
         return rotation_status;
     }
-    camera_fb(bool fail, bool& fail_start, bool& fail_stop, std::vector<std::string>& events)
+    camera_fb(bool fail, bool& fail_start, bool& fail_stop, bool& fail_deinit, std::vector<std::string>& events)
         : hal_linux_fb(1, 0), m_fail(fail), m_fail_start(fail_start),
-          m_fail_stop(fail_stop), m_events(events) {}
+          m_fail_stop(fail_stop), m_fail_deinit(fail_deinit), m_events(events) {}
     std::int8_t init() override {
         m_events.push_back("init fb");
         return m_fail ? hal::CONTROL_INVALID_STATE : hal::CONTROL_OK;
     }
-    std::int8_t deinit() override { m_events.push_back("deinit fb"); return 0; }
+    std::int8_t deinit() override { m_events.push_back("deinit fb"); return m_fail_deinit ? hal::CONTROL_INVALID_STATE : 0; }
     std::int8_t start() override {
         m_events.push_back("start fb");
         return m_fail_start ? hal::CONTROL_INVALID_STATE : hal::CONTROL_OK;
@@ -119,6 +125,7 @@ private:
     bool m_fail;
     bool& m_fail_start;
     bool& m_fail_stop;
+    bool& m_fail_deinit;
     std::vector<std::string>& m_events;
 };
 
@@ -254,6 +261,9 @@ public:
     std::shared_ptr<camera_fb> last_fb;
     bool fail_next_fb = false;
     bool support_display_size = false;
+    hal::display_rotation initial_rotation = hal::display_rotation::ROTATION_0;
+    bool fail_deinit_fb = false;
+    bool change_rotation_on_confirmation = false;
     std::shared_ptr<camera_scl> last_scl;
     std::shared_ptr<camera_scl> last_recording_scl;
     hal::scl_output_config initial_recording_output{true, {}, 3840, 2160};
@@ -307,11 +317,15 @@ protected:
                                                   recording_path, events, fail_deinit_file)};
         }
         if (type == hal::HW_TYPE_LINUX_FB) {
-            last_fb = std::make_shared<camera_fb>(fail_fb || fail_next_fb, fail_start_fb, fail_stop_fb, events);
+            last_fb = std::make_shared<camera_fb>(fail_fb || fail_next_fb, fail_start_fb, fail_stop_fb, fail_deinit_fb, events);
             fail_next_fb = false;
+            last_fb->change_rotation_on_confirmation = change_rotation_on_confirmation;
             if (support_display_size) {
                 last_fb->size_status = hal::CONTROL_OK;
                 last_fb->rotation_status = hal::CONTROL_OK;
+                last_fb->rotation = initial_rotation;
+                last_fb->recommended_size = initial_rotation == hal::display_rotation::ROTATION_90
+                    ? hal::display_size{320,170} : hal::display_size{170,320};
             }
             return {hal::CONTROL_OK, last_fb};
         }
@@ -322,12 +336,225 @@ protected:
 
 int main()
 {
+    // 种子1/算法3的关键序列：录像停止后，预览启停及旋转只更新预热，随后可再次录像。
+    {
+        camera_factory factory;
+        factory.support_display_size = true;
+        sx_app::camera camera(factory);
+        check(camera.preparePreview() == 0 && camera.prepareRecording(sx_app::recording_request{}) == 0 &&
+              camera.startRecording() == 0 && camera.stopRecording() == 0,
+              "prepare stopped recording preheat for single-node regression");
+        for (unsigned i = 0; i < 2; ++i) {
+            factory.events.clear();
+            check(camera.startPreview() == 0 && camera.stopPreview() == 0,
+                  "preview restart alongside stopped recording preheat");
+            factory.last_fb->rotation = i == 0 ? hal::display_rotation::ROTATION_90 : hal::display_rotation::ROTATION_0;
+            factory.last_fb->recommended_size = i == 0 ? hal::display_size{320,170} : hal::display_size{170,320};
+            check(camera.pollDisplayRotation() == 0, "rotate with stopped recording preheat");
+            check(std::find(factory.events.begin(), factory.events.end(), "start file") == factory.events.end() &&
+                  std::find(factory.events.begin(), factory.events.end(), "start venc") == factory.events.end(),
+                  "preview and preheat rotation do not start recording consumers");
+            const auto state = camera.getStatus();
+            check(state.recording_prepared && !state.recording_running && !state.recording_runtime_active,
+                  "recording retains only preparation after preview operations");
+        }
+        check(camera.releasePreview() == 0, "release preview before second recording");
+        factory.events.clear();
+        check(camera.startRecording() == 0 &&
+              std::count(factory.events.begin(), factory.events.end(), "start file") == 1 &&
+              std::count(factory.events.begin(), factory.events.end(), "start venc") == 1,
+              "second recording explicitly starts its consumers once");
+        check(camera.deinit() == 0, "cleanup single-node camera regression");
+    }
+
+    // 用可注入平台方向控制触发真实camera编排；不通过Web直接操作BSP。
+    {
+        camera_factory factory;
+        factory.support_display_size = true;
+        class orientation_control final : public hal::orientation_test_control {
+        public:
+            explicit orientation_control(camera_factory& factory) : factory(factory) {}
+            camera_factory& factory;
+            bool enabled = false;
+            int set_test_enabled(bool value) override {
+                enabled = value;
+                if (!value) { return set_direction(hal::display_rotation::ROTATION_0); }
+                return 0;
+            }
+            int set_direction(hal::display_rotation rotation) {
+                factory.initial_rotation = rotation;
+                if (factory.last_fb) {
+                    factory.last_fb->rotation = rotation;
+                    factory.last_fb->recommended_size = rotation == hal::display_rotation::ROTATION_90
+                        ? hal::display_size{320,170} : hal::display_size{170,320};
+                }
+                return 0;
+            }
+            int set_test_rotation(hal::display_rotation rotation) override {
+                return enabled ? set_direction(rotation) : hal::CONTROL_INVALID_STATE;
+            }
+        } orientation(factory);
+        sx_app::camera camera(factory);
+        check(camera.preparePreview() == 0 && camera.startPreview() == 0 &&
+              camera.prepareRecording(sx_app::recording_request{}) == 0, "prepare rotation session fixture");
+        sx_app::camera_controller control(camera, &orientation);
+        check(control.submit({sx_app::camera_operation::test_landscape, {}}).status == sx_app::submission_status::invalid_command,
+              "ordinary client cannot enable simulation");
+        const auto token = control.acquire_session();
+        check(token.has_value(), "rotation session acquires idle recording preheat");
+        auto run = [&](sx_app::camera_operation op) {
+            const auto command = control.submit_session(*token, {op, {}});
+            check(command.status == sx_app::submission_status::accepted && control.process_one(), "execute session rotation command");
+            return *control.query(command.id)->camera_status;
+        };
+        check(run(sx_app::camera_operation::test_landscape) == 0, "landscape reuses normal rotation path");
+        auto state = control.snapshot();
+        check(state.camera.sensor->width == 3840 && state.camera.preview_output->width == 302 &&
+              state.camera.recording->encoder.width == 3840 && state.camera.preview_running && !state.camera.recording_running,
+              "simulated rotation updates source preview and recording preheat");
+        check(run(sx_app::camera_operation::start_recording) == 0, "start before protected rotation");
+        check(run(sx_app::camera_operation::test_orientation_release) == hal::CONTROL_WOULD_BLOCK && orientation.enabled,
+              "active recording cannot return physical orientation source");
+        check(run(sx_app::camera_operation::test_portrait) == hal::CONTROL_WOULD_BLOCK &&
+              control.snapshot().camera.test_rotation == hal::display_rotation::ROTATION_90 &&
+              control.snapshot().camera.recording_running, "running recording rejects simulation before changing source");
+        check(run(sx_app::camera_operation::stop_recording) == 0 && run(sx_app::camera_operation::test_portrait) == 0,
+              "stop allows portrait preheat update");
+        check(run(sx_app::camera_operation::stop_preview) == 0 && run(sx_app::camera_operation::release_recording) == 0 &&
+              run(sx_app::camera_operation::release_preview) == 0 && run(sx_app::camera_operation::test_orientation_release) == 0,
+              "cleanup returns physical direction source");
+        check(!orientation.enabled && !control.snapshot().camera.test_rotation && control.release_session(*token),
+              "simulation disabled before session returns");
+        check(camera.deinit() == 0, "cleanup rotation fixture");
+    }
+    // 独占控制会话不抢占实际录像；录像停止后的预热可以交给长任务。
+    {
+        camera_factory factory;
+        sx_app::camera camera(factory);
+        check(camera.prepareRecording(sx_app::recording_request{}) == 0 && camera.startRecording() == 0,
+              "record before exclusive session checks");
+        sx_app::camera_controller control(camera);
+        factory.events.clear();
+        check(!control.acquire_session() && factory.events.empty(), "active recording rejects session without disruption");
+        const auto stopped = control.submit({sx_app::camera_operation::stop_recording, {}});
+        check(stopped.status == sx_app::submission_status::accepted && control.process_one(), "stop through controller");
+        const auto token = control.acquire_session();
+        check(token && control.release_session(*token), "stopped recording preheat permits exclusive session");
+        check(camera.deinit() == 0, "cleanup exclusive session fixture");
+    }
+    // 独立竖向录像预热后新增预览，无需重新创建公共源。
+    {
+        camera_factory factory;
+        factory.support_display_size = true;
+        sx_app::camera camera(factory);
+        check(camera.prepareRecording(sx_app::recording_request{}) == 0, "portrait recording preheat alone");
+        const auto source = factory.last_sensor;
+        const auto encoder = factory.last_encoder;
+        const auto mode_changes = source->mode_changes;
+        factory.events.clear();
+        check(camera.preparePreview() == 0, "prepare preview over existing portrait preheat");
+        check(factory.last_sensor == source && factory.last_encoder == encoder &&
+              camera.getStatus().preview_output->width == 170 && camera.getStatus().preview_output->height == 302,
+              "same-mode preview preserves preheat objects and fits portrait ratio");
+        check(source->mode_changes == mode_changes, "same-mode preview does not change source");
+        check(camera.releasePreview() == 0 && camera.preparePreview() == 0,
+              "repeated preview release/prepare alongside retained recording");
+        check(camera.deinit() == 0, "cleanup portrait reprepare fixture");
+    }
+    // 预览优先覆盖冲突的显式尺寸，仍保留编码/显式码率策略。
+    {
+        camera_factory factory;
+        factory.support_display_size = true;
+        sx_app::camera camera(factory);
+        sx_app::recording_request request;
+        request.size_selection = sx_app::recording_size_selection::explicit_size;
+        request.encoder.width = 1080; request.encoder.height = 1920;
+        request.bitrate_selection = sx_app::recording_bitrate_selection::explicit_bitrate;
+        request.encoder.bitrate_bps = 20000000;
+        check(camera.prepareRecording(request) == 0, "explicit portrait preheat before landscape preview");
+        const auto source = factory.last_sensor;
+        const auto encoder = factory.last_encoder;
+        const auto recording_scl = factory.last_recording_scl;
+        factory.initial_rotation = hal::display_rotation::ROTATION_90;
+        factory.events.clear();
+        check(camera.preparePreview() == 0, "preview priority reconfigures portrait preheat to landscape");
+        sx_app::resolved_recording_config selected;
+        check(camera.getRecordingSelection(selected) == 0 &&
+              selected.request.size_selection == sx_app::recording_size_selection::automatic_maximum &&
+              selected.config.encoder.width == 3840 && selected.config.encoder.height == 2160 &&
+              selected.config.encoder.bitrate_bps == 20000000 &&
+              selected.request.bitrate_selection == sx_app::recording_bitrate_selection::explicit_bitrate,
+              "priority replaces old size intent and selects maximum while preserving bitrate policy");
+        check(factory.last_sensor == source && factory.last_encoder == encoder && factory.last_recording_scl == recording_scl,
+              "priority reconfigure retains logical preheat nodes");
+        check(std::find(factory.events.begin(), factory.events.end(), "start venc") == factory.events.end(),
+              "priority preparation never starts recording");
+        check(camera.releasePreview() == 0, "release priority preview");
+        check(camera.startRecording() == 0, "start recording to verify setting lock");
+        factory.initial_rotation = hal::display_rotation::ROTATION_0;
+        factory.events.clear();
+        check(camera.preparePreview() == hal::CONTROL_WOULD_BLOCK,
+              "running recording rejects preview-required source switch");
+        check(factory.events.empty(), "running recording not stopped or rebound by rejected preview");
+        check(camera.deinit() == 0, "cleanup priority fixture");
+    }
+    // 新预览节点失败时精确恢复旧源、显式录像请求及预热配置。
+    {
+        camera_factory factory;
+        factory.support_display_size = true;
+        sx_app::camera camera(factory);
+        sx_app::recording_request request;
+        request.size_selection = sx_app::recording_size_selection::explicit_size;
+        request.encoder.width = 1080; request.encoder.height = 1920;
+        check(camera.prepareRecording(request) == 0, "preheat before failed preview");
+        const auto source = factory.last_sensor;
+        const auto encoder = factory.last_encoder;
+        factory.initial_rotation = hal::display_rotation::ROTATION_90;
+        encoder->fail_next_config = true;
+        check(camera.preparePreview() != 0 && camera.getStatus().sensor->width == 1728 &&
+              !camera.getStatus().preview_preparation_restore_pending,
+              "failed preheat encoder reconfigure restores old source without pending preview");
+        factory.change_rotation_on_confirmation = true;
+        check(camera.preparePreview() == hal::CONTROL_WOULD_BLOCK &&
+              camera.getStatus().sensor->width == 1728 && !camera.getStatus().preview_resources_present,
+              "direction changed during preparation rolls back source and new preview resources");
+        sx_app::resolved_recording_config unchanged;
+        check(camera.getRecordingSelection(unchanged) == 0 &&
+              unchanged.request.size_selection == sx_app::recording_size_selection::explicit_size &&
+              unchanged.config.encoder.width == 1080,
+              "direction confirmation failure preserves explicit recording intent");
+        factory.change_rotation_on_confirmation = false;
+        factory.fail_fb = true;
+        check(camera.preparePreview() != 0, "preview fb init fails after priority source change");
+        sx_app::resolved_recording_config selected;
+        check(camera.getRecordingSelection(selected) == 0 &&
+              selected.request.size_selection == sx_app::recording_size_selection::explicit_size &&
+              selected.config.encoder.width == 1080 && camera.getStatus().sensor->width == 1728 &&
+              !camera.getStatus().preview_resources_present,
+              "failed preview restores old portrait source and explicit request");
+        check(factory.last_sensor == source && factory.last_encoder == encoder, "rollback keeps preheat objects");
+        factory.fail_deinit_fb = true;
+        check(camera.preparePreview() != 0 && camera.getStatus().preview_preparation_restore_pending,
+              "failed fb cleanup preserves source restore record");
+        check(camera.startRecording() == hal::CONTROL_INVALID_STATE && camera.releaseRecording() != 0,
+              "pending preview cleanup protects preheat recovery dependencies");
+        factory.fail_fb = false;
+        factory.fail_deinit_fb = false;
+        check(camera.retryPreviewReconfiguration() == 0 && !camera.getStatus().preview_preparation_restore_pending,
+              "explicit recovery works without prepared preview");
+        check(camera.getRecordingSelection(selected) == 0 && selected.config.encoder.width == 1080 &&
+              selected.request.size_selection == sx_app::recording_size_selection::explicit_size,
+              "deferred recovery restores request as well as hardware parameters");
+        check(camera.preparePreview() == 0 && camera.deinit() == 0, "retry preview after cleanup recovery");
+    }
     {
         camera_factory factory;
         factory.support_display_size = true;
         sx_app::camera camera(factory);
         check(camera.preparePreview() == 0 && camera.startPreview() == 0,
               "preview for failed preparation cleanup");
+        factory.last_fb->rotation = hal::display_rotation::ROTATION_90;
+        factory.last_fb->recommended_size = {320, 170};
         factory.fail_file = true;
         factory.fail_deinit_file = true;
         check(camera.prepareRecording(sx_app::recording_request{}) != 0,
@@ -339,7 +566,7 @@ int main()
         factory.fail_file = false;
         check(camera.releaseRecording() == 0, "retry failed recording cleanup and restore source");
         hal::sensor_mode mode;
-        check(factory.last_sensor->get_mode(mode) == 0 && mode.width == 3840 && mode.height == 2160,
+        check(factory.last_sensor->get_mode(mode) == 0 && mode.width == 1728 && mode.height == 3072,
               "source snapshot survives failed cleanup and deinit");
         check(camera.deinit() == 0, "deinit succeeds after deferred cleanup");
     }
@@ -348,16 +575,18 @@ int main()
         factory.support_display_size = true;
         sx_app::camera camera(factory);
         check(camera.preparePreview() == 0 && camera.startPreview() == 0,
-              "initial landscape source with portrait screen");
+              "initial portrait source follows screen before first start");
+        factory.last_fb->rotation = hal::display_rotation::ROTATION_90;
+        factory.last_fb->recommended_size = {320, 170};
         const auto source = factory.last_sensor;
         const auto scl = factory.last_scl;
         factory.events.clear();
         sx_app::recording_request request;
         request.size_selection = sx_app::recording_size_selection::explicit_size;
-        request.encoder.width = 1920; request.encoder.height = 1080;
+        request.encoder.width = 1080; request.encoder.height = 1920;
         check(camera.prepareRecording(request) == hal::CONTROL_INVALID_ARGUMENT && factory.events.empty(),
               "reject direction conflict before modifying preview");
-        request.encoder.width = 720; request.encoder.height = 1280;
+        request.encoder.width = 1280; request.encoder.height = 720;
         check(camera.prepareRecording(request) == hal::CONTROL_UNSUPPORTED && factory.events.empty(),
               "reject unlisted size before modifying preview");
         request = sx_app::recording_request{};
@@ -365,15 +594,15 @@ int main()
         check(camera.prepareRecording(request) != 0, "file preparation fails after source coordination");
         hal::sensor_mode mode;
         hal::scl_output_config output;
-        check(source->get_mode(mode) == 0 && mode.width == 3840 && mode.height == 2160,
+        check(source->get_mode(mode) == 0 && mode.width == 1728 && mode.height == 3072,
               "late recording failure restores previous sensor mode");
-        check(scl->get_output_config(kPreviewOutput, output) == 0 && output.width == 170 && output.height == 304,
+        check(scl->get_output_config(kPreviewOutput, output) == 0 && output.width == 170 && output.height == 302,
               "late recording failure restores exact previous preview config");
         factory.fail_file = false;
         check(camera.prepareRecording(request) == 0, "initial portrait preparation succeeds after recovery");
         sx_app::resolved_recording_config selected;
-        check(camera.getRecordingSelection(selected) == 0 && selected.config.encoder.width == 1080 &&
-              selected.config.encoder.height == 1920, "first preparation selects portrait maximum");
+        check(camera.getRecordingSelection(selected) == 0 && selected.config.encoder.width == 3840 &&
+              selected.config.encoder.height == 2160, "first preparation selects landscape maximum");
         check(factory.last_sensor == source && factory.last_scl == scl,
               "initial coordination retains preview objects");
         check(camera.deinit() == 0, "cleanup initially coordinated recording");
@@ -422,14 +651,28 @@ int main()
               "failed preheat restores encoder config");
         check(camera.retryPreviewReconfiguration() == 0 && camera.pollDisplayRotation() == 0,
               "retry landscape preheat after old configuration restored");
+        sx_app::recording_capabilities running_capabilities;
         check(camera.startRecording() == 0, "start prepared landscape recording");
         factory.last_fb->rotation = hal::display_rotation::ROTATION_0;
         factory.last_fb->recommended_size = {170, 320};
         factory.events.clear();
+        check(camera.queryRecordingCapabilities({}, running_capabilities) == 0 &&
+              running_capabilities.sensor.width == 3840 && factory.events.empty(),
+              "running capability query keeps locked landscape despite portrait screen");
         check(camera.pollDisplayRotation() == hal::CONTROL_WOULD_BLOCK && factory.events.empty(),
               "recording prevents source change");
-        check(camera.stopRecording() == 0 && camera.pollDisplayRotation() == 0,
+        check(camera.stopRecording() == 0, "stop recording before direction coordination");
+        factory.events.clear();
+        check(camera.queryRecordingCapabilities({}, running_capabilities) == hal::CONTROL_WOULD_BLOCK &&
+              running_capabilities.sensor.width == 3840 && factory.events.empty(),
+              "stopped direction conflict returns busy without switching sensor or changing output");
+        check(camera.pollDisplayRotation() == 0,
               "after stop next control poll updates preheat without release");
+        factory.events.clear();
+        check(camera.queryRecordingCapabilities({}, running_capabilities) == 0 &&
+              running_capabilities.sensor.width == 1728 && running_capabilities.profiles.size() == 1 &&
+              running_capabilities.profiles[0].width == 1080 && running_capabilities.profiles[0].height == 1920 &&
+              factory.events.empty(), "portrait capability query excludes landscape sizes after coordination");
         check(camera.getRecordingSelection(resolved) == 0 && resolved.config.encoder.width == 1080,
               "stopped recording is preheated for latest direction");
         check(camera.deinit() == 0, "cleanup coordinated preheat");
@@ -438,7 +681,47 @@ int main()
         camera_factory factory;
         sx_app::camera camera(factory);
         sx_app::recording_request request;
+        sx_app::recording_capabilities capabilities;
+        capabilities.sensor = {123, 456, 1, 1};
+        factory.events.clear();
+        check(camera.queryRecordingCapabilities({}, capabilities) == hal::CONTROL_INVALID_STATE &&
+              capabilities.sensor.width == 123 && factory.events.empty(),
+              "capability query before preparation does not allocate or overwrite output");
         check(camera.prepareRecording(request) == 0, "resolve automatic recording without preview");
+        factory.events.clear();
+        check(camera.queryRecordingCapabilities({}, capabilities) == 0 && capabilities.profiles.size() == 2 &&
+              capabilities.sensor.width == 3840 && capabilities.profiles[0].width == 3840 &&
+              capabilities.profiles[1].width == 1920 &&
+              capabilities.profiles[0].recommended_bitrate_bps == 83886080 && factory.events.empty(),
+              "prepared capability query filters aspect and returns recommendations without resource changes");
+        {
+            sx_app::camera_controller control(camera);
+            sx_app::camera_command command;
+            command.operation = sx_app::camera_operation::query_recording_capabilities;
+            const auto queued = control.submit(command);
+            check(queued.status == sx_app::submission_status::accepted && control.process_one(),
+                  "capability command executes through control queue");
+            const auto result = control.query(queued.id);
+            check(result && result->camera_status == 0 && result->capabilities &&
+                  result->capabilities->profiles.size() == 2 && result->capabilities->sensor.width == 3840 &&
+                  factory.events.empty(), "query result carries capabilities without touching resources");
+            command.capability_query.codec = hal::video_codec::MJPEG;
+            const auto failed = control.submit(command);
+            check(failed.status == sx_app::submission_status::accepted && control.process_one(),
+                  "unsupported capability query also completes");
+            check(control.query(failed.id)->camera_status == hal::CONTROL_UNSUPPORTED &&
+                  !control.query(failed.id)->capabilities,
+                  "failed query publishes no stale capability payload");
+        }
+        auto invalid_query = sx_app::recording_capability_query{};
+        invalid_query.fps_den = 0;
+        check(camera.queryRecordingCapabilities(invalid_query, capabilities) == hal::CONTROL_INVALID_ARGUMENT &&
+              capabilities.profiles.size() == 2, "invalid query preserves last successful output");
+        auto unsupported_query = sx_app::recording_capability_query{};
+        unsupported_query.codec = hal::video_codec::MJPEG;
+        check(camera.queryRecordingCapabilities(unsupported_query, capabilities) == hal::CONTROL_UNSUPPORTED &&
+              capabilities.profiles.size() == 2 && factory.events.empty(),
+              "unsupported codec does not change prepared encoder or old query output");
         sx_app::resolved_recording_config resolved;
         check(camera.getRecordingSelection(resolved) == 0 &&
               resolved.config.encoder.width == 3840 && resolved.config.encoder.bitrate_bps == 83886080,
@@ -587,7 +870,7 @@ int main()
         auto display = rotation_factory.last_fb;
         check(rotation_camera.pollDisplayRotation() == hal::CONTROL_UNSUPPORTED &&
               rotation_camera.pollDisplayRotation() == hal::CONTROL_UNSUPPORTED &&
-              display->rotation_queries == 1, "unsupported display is queried only once");
+              display->rotation_queries == 2, "prepare queries direction once; unsupported polling is cached");
         check(rotation_camera.releasePreview() == 0 && rotation_camera.preparePreview() == 0,
               "reprepare resets rotation support detection");
         display = rotation_factory.last_fb;
@@ -600,7 +883,7 @@ int main()
         display->rotation_status = hal::CONTROL_OK;
         display->rotation = hal::display_rotation::ROTATION_90;
         check(rotation_camera.pollDisplayRotation() == 0 &&
-              rotation_camera.pollDisplayRotation() == 0 && display->rotation_queries == 4,
+              rotation_camera.pollDisplayRotation() == 0 && display->rotation_queries == 5,
               "retry after failure and continue polling after direction changes");
         check(rotation_factory.events == events_before_polling,
               "rotation polling never reconfigures or starts or stops nodes");
@@ -679,6 +962,10 @@ int main()
         check(preview.preparePreview() == 0, "prepare before start failure");
         preview_factory.fail_start_fb = true;
         check(preview.startPreview() != 0, "propagate start failure");
+        const auto failed_start = preview.getStatus();
+        check(!failed_start.preview_prepared && failed_start.preview_resources_present &&
+              failed_start.preview_cleanup_required,
+              "failed start keeps cleanup resources visible despite prepared=false");
         preview_factory.fail_start_fb = false;
         check(preview.startPreview() == hal::CONTROL_INVALID_STATE,
               "start failure must require release before retry");
@@ -687,12 +974,19 @@ int main()
               "start before stop failure");
         preview_factory.fail_stop_fb = true;
         check(preview.stopPreview() != 0, "propagate stop failure");
+        const auto failed_stop = preview.getStatus();
+        check(failed_stop.preview_resources_present && failed_stop.preview_runtime_active &&
+              failed_stop.preview_cleanup_required,
+              "partial stop exposes runtime refs and cleanup need");
         preview_factory.events.clear();
         check(preview.startPreview() == hal::CONTROL_INVALID_STATE &&
                   preview_factory.events.empty(), "partial stop must not falsely report restart success");
         check(preview.releasePreview() != 0, "retain state while stop keeps failing");
         preview_factory.fail_stop_fb = false;
         check(preview.releasePreview() == 0, "retry release after stop failure");
+        const auto released = preview.getStatus();
+        check(!released.preview_resources_present && !released.preview_cleanup_required &&
+              !released.preview_runtime_active, "successful release clears cleanup state");
     }
 
     camera_factory factory;

@@ -23,6 +23,8 @@ else()
 endif()
 message(STATUS "HAL platform: ${HAL_PLATFORM}")
 
+option(SV_HAL_ENABLE_WEB "Enable optional browser camera control" OFF)
+
 set(HAL_SOURCE_FILES)
 set(HAL_HEADER_FILES)
 set(HAL_INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -40,6 +42,9 @@ foreach(module IN LISTS HAL_MODULE_DIRS)
     file(GLOB_RECURSE module_headers CONFIGURE_DEPENDS
         "${module_dir}/*.h"
     )
+    # Web不参与通用app递归收集，由可选独立目标管理。
+    list(FILTER module_sources EXCLUDE REGEX "/app/web/")
+    list(FILTER module_headers EXCLUDE REGEX "/app/web/")
     list(APPEND HAL_SOURCE_FILES ${module_sources})
     list(APPEND HAL_HEADER_FILES ${module_headers})
     list(APPEND HAL_INCLUDE_DIRS "${module_dir}")
@@ -60,9 +65,29 @@ target_include_directories(sv_hal_logging BEFORE PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/spdlog/include")
 target_link_libraries(sv_hal_logging PRIVATE Threads::Threads)
 
+# 测试执行器与Web独立；关闭Web也可由其他协议接入。
+list(FILTER HAL_SOURCE_FILES EXCLUDE REGEX "/app/testing/")
+add_library(sv_hal_testing STATIC
+    app/testing/test_actions.cpp
+    app/testing/test_control.cpp
+    app/testing/test_runner.cpp
+    app/testing/test_recording_files.cpp)
+target_include_directories(sv_hal_testing PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(sv_hal_testing PRIVATE Threads::Threads sv_hal_logging)
+
 add_executable(hal_demo ${HAL_SOURCE_FILES} ${HAL_HEADER_FILES})
 target_include_directories(hal_demo PRIVATE ${HAL_INCLUDE_DIRS})
-target_link_libraries(hal_demo PRIVATE Threads::Threads sv_hal_logging)
+target_link_libraries(hal_demo PRIVATE Threads::Threads sv_hal_logging sv_hal_testing)
+
+if(SV_HAL_ENABLE_WEB)
+    add_library(sv_hal_web STATIC app/web/web_server.cpp)
+    target_include_directories(sv_hal_web PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib")
+    target_link_libraries(sv_hal_web PRIVATE Threads::Threads sv_hal_logging sv_hal_testing)
+    target_compile_definitions(hal_demo PRIVATE SV_HAL_ENABLE_WEB=1)
+    target_link_libraries(hal_demo PRIVATE sv_hal_web)
+endif()
 
 include(CTest)
 if(BUILD_TESTING AND HAL_PLATFORM STREQUAL "test")
@@ -124,6 +149,53 @@ if(BUILD_TESTING AND HAL_PLATFORM STREQUAL "test")
 endif()
 
 if(BUILD_TESTING)
+    # 不依赖SDK，用protected虚接口与真实文件验证单节点访问桥不触碰旁路。
+    add_executable(single_element_control_test
+        tests/single_element_control_test.cpp
+        bsp/308g/raw_bitstream_file.cpp)
+    target_include_directories(single_element_control_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(single_element_control_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME single_element_control COMMAND single_element_control_test)
+
+    add_executable(test_runner_test tests/test_runner_test.cpp)
+    target_link_libraries(test_runner_test PRIVATE sv_hal_testing)
+    add_test(NAME test_runner COMMAND test_runner_test)
+
+    add_executable(camera_availability_test tests/camera_availability_test.cpp)
+    target_include_directories(camera_availability_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME camera_availability COMMAND camera_availability_test)
+
+    if(SV_HAL_ENABLE_WEB)
+        add_executable(recording_form_test tests/recording_form_test.cpp)
+        target_include_directories(recording_form_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        add_test(NAME recording_form COMMAND recording_form_test)
+
+        add_executable(web_server_test tests/web_server_test.cpp)
+        target_include_directories(web_server_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib")
+        target_link_libraries(web_server_test PRIVATE sv_hal_web Threads::Threads)
+        add_test(NAME web_server COMMAND web_server_test)
+        set_tests_properties(web_server PROPERTIES TIMEOUT 20)
+    endif()
+
+    add_executable(camera_controller_test
+        tests/camera_controller_test.cpp
+        app/control/camera_controller.cpp
+        app/camera/camera.cpp
+        app/camera/recording_selection.cpp
+        hal/hal_node_factory.cpp
+        hal/hal_base_node.cpp
+        hal/hal_pipeline.cpp
+        hal/hal_pipeline_reconfiguration.cpp
+        hal/hal_node_identity.cpp
+        hal/hal_pipeline_resources.cpp
+    )
+    target_include_directories(camera_controller_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(camera_controller_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME camera_controller COMMAND camera_controller_test)
+    set_tests_properties(camera_controller PROPERTIES TIMEOUT 10)
+
     add_executable(pipeline_reconfiguration_test
         tests/pipeline_reconfiguration_test.cpp
         hal/hal_base_node.cpp
@@ -149,6 +221,7 @@ if(BUILD_TESTING)
         bsp/308g/screen_orientation.cpp
     )
     target_include_directories(screen_orientation_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(screen_orientation_test PRIVATE Threads::Threads)
     add_test(NAME screen_orientation COMMAND screen_orientation_test)
 
     # 不依赖 SDK，只测试同步码流文件的实际文件操作。
@@ -180,6 +253,7 @@ if(BUILD_TESTING)
     # camera lifecycle uses a software factory and does not access platform SDKs.
     add_executable(camera_lifecycle_test
         tests/camera_lifecycle_test.cpp
+        app/control/camera_controller.cpp
         app/camera/camera.cpp
         app/camera/recording_selection.cpp
         hal/hal_node_factory.cpp
