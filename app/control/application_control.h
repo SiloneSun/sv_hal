@@ -7,7 +7,7 @@ namespace sx_app {
 // 协议无关的App命令数据；传输层只做HTTP/HID/IPC编码转换，不获取设备接口。
 struct start_test_command { test_config config; };
 struct stop_test_command { std::uint64_t id{0}; };
-enum class app_gimbal_operation { initialize, release, enable, disable, recenter, stop, refresh, acquire, input, relinquish };
+enum class app_gimbal_operation { initialize, release, enable, disable, recenter, stop, refresh, acquire, input, relinquish, turn_back };
 struct gimbal_command {
     app_gimbal_operation operation{app_gimbal_operation::stop};
     std::uint64_t token{0}, sequence{0};

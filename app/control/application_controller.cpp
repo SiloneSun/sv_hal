@@ -65,6 +65,7 @@ gimbal_command_reply application_controller::submit(const gimbal_command& comman
     case app_gimbal_operation::enable: return enableGimbal(true);
     case app_gimbal_operation::disable: return enableGimbal(false);
     case app_gimbal_operation::recenter: return recenterGimbal();
+    case app_gimbal_operation::turn_back: return turnBackGimbal();
     case app_gimbal_operation::stop: return stopGimbal();
     case app_gimbal_operation::refresh: return refreshGimbal();
     case app_gimbal_operation::acquire: return acquireGimbal();
@@ -79,6 +80,8 @@ gimbal_command_reply application_controller::releaseGimbal()
 { return command_reply(gimbal->submit(gimbal_operation::release)); }
 gimbal_command_reply application_controller::enableGimbal(bool enabled)
 { return command_reply(gimbal->submit(enabled ? gimbal_operation::enable : gimbal_operation::disable)); }
+gimbal_command_reply application_controller::turnBackGimbal()
+{ return command_reply(gimbal->submit(gimbal_operation::turn_back)); }
 gimbal_command_reply application_controller::recenterGimbal()
 { return command_reply(gimbal->submit(gimbal_operation::recenter)); }
 gimbal_command_reply application_controller::stopGimbal()

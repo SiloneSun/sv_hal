@@ -28,9 +28,10 @@ gimbal_submission gimbal_controller::submit(gimbal_operation operation)
 {
     std::lock_guard<std::mutex> lock(mutex);
     if (!state.accepting) { return {hal::CONTROL_UNSUPPORTED, 0}; }
-    if (operation < gimbal_operation::initialize || operation > gimbal_operation::refresh) {
+    if (operation < gimbal_operation::initialize || operation > gimbal_operation::turn_back) {
         return {hal::CONTROL_INVALID_ARGUMENT, 0};
     }
+    if (operation == gimbal_operation::turn_back && !state.capabilities.turn_back) { return {hal::CONTROL_UNSUPPORTED, 0}; }
     if (operation == gimbal_operation::recenter && !state.capabilities.recenter) { return {hal::CONTROL_UNSUPPORTED, 0}; }
     if (operation != gimbal_operation::stop && (pending || state.busy)) { return {hal::CONTROL_WOULD_BLOCK, 0}; }
     // 停止撤销尚未执行的离散请求；在途事务返回后先处理停止。
@@ -87,6 +88,7 @@ int gimbal_controller::execute(gimbal_operation operation)
     case gimbal_operation::enable: return hardware->enable_motors(true);
     case gimbal_operation::disable: return hardware->enable_motors(false);
     case gimbal_operation::recenter: return hardware->recenter();
+    case gimbal_operation::turn_back: return hardware->turn_back();
     case gimbal_operation::stop: return hardware->stop_motion();
     case gimbal_operation::refresh: return hardware->refresh_status();
     }

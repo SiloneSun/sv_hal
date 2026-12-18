@@ -1048,3 +1048,13 @@
 - 仅realtime SCL（逻辑实例0、平台Dev0）输出Port1用于预览安装补偿，mirror=true及flip=true；RDMA SCL（实例1、平台Dev1）Port0的录像/UVC分支保持原方向。补偿固定在adaptor，不上移camera/HAL，不修改sv_element。
 - SCL初始化时通过sv_port_out公开set_mirror/set_flip接口转发，不能从adaptor直接调用sv_scl受保护的set_outport_mirror/set_outport_flip；在输出尚未使能的前提下保存端口mirror/flip；sv_scl对应setter先保存缓存，再因未使能返回false，此阶段不把它视为硬件已写入。实际enable_out_port统一写入SDK输出参数。stop/start及尺寸重配沿用缓存，deinit后新建时重新设置。
 - 不改framebuffer原有横竖屏呈现逻辑；本轮仅静态核对配置位置及git diff --check，按用户规则不编译。需上板验证预览、录像、UVC方向以及旋转/重启后的预览补偿。
+
+
+### 29.6 云台回头能力（2026-12-18，设备端未编译/未上板）
+
+- 用户要求云台增加回头并接入独立guvcview。HAL新增turn_back及默认false的能力标志；未实现平台返回UNSUPPORTED。App独立命令沿用串行排队、撤销旧摇杆凭据和异步结果，不把机械转动完成当作协议应答。
+- 智云参数参考sv_stream_demo/gimbal/gimbal_controller.h的RETURN_HEAD：0xC021/1；回中为同命令/0。适配层复用change_heading_locked：检查初始化/通信/电机状态，先三轴停速，再发送回头，失败尽力清零。仅参考协议，不引入参考应用源码依赖，不自动改变Sensor、ISP或自拍镜像。
+- SVC1追加opcode12及flags bit7的turn_back支持标志，已有编号与64字节格式保持；重复请求不再次触发朝向切换。沿用既有XU selector，不修改sv_hal_uvc_configfs.sh。
+- guvcview新增“回头 / Turn Back”按钮，根据支持位启用；后台线程仍只发送UVC协议，不直接访问设备App对象。需要先初始化且电机已开启，接收结果与最近执行结果分别显示。旧设备不报告支持时按钮禁用。
+- 本次设备文件：hal/hal_gimbal.h；app/gimbal/gimbal_control.h、gimbal_controller.cpp；app/control/application_control.h、application_controller.h/.cpp；hal_adaptor/zhiyun/zhiyun_gimbal.h/.cpp；bsp/308g/gimbal/zhiyun_protocol.h；app/uvc/uvc_controls.cpp；tests/gimbal_controller_test.cpp、zhiyun_gimbal_test.cpp、uvc_controls_test.cpp；本规则文档。
+- 本次主机文件：guvcview/sv_uvc_control.h/.c、gui_gtk3_sv_controls.c；tests/sv_uvc_transport_test.c；SV_UVC_CONTROLS.md。主机本机编译安装及传输模拟测试通过；设备只静态检查，新增设备测试源码未编译/执行，回头动作及方向仍待用户上板验证。

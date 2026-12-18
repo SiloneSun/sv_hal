@@ -8,6 +8,8 @@ namespace bsp_308g::zhiyun {
 // 本地独立重写；不链接或包含参考应用。CRC为CCITT，初值0，多项式0x1021。
 constexpr std::uint16_t kPitchSpeed = 0x1001, kRollSpeed = 0x1002, kYawSpeed = 0x1003;
 constexpr std::uint16_t kEnable = 0xc003, kDisable = 0xc004, kCenter = 0xc021;
+// 参数参考sv_stream_demo/gimbal/gimbal_controller.h的RETURN_CENTER/RETURN_HEAD。
+constexpr std::uint16_t kRecenterParameter = 0, kTurnBackParameter = 1;
 constexpr std::uint16_t kPowerStatus = 0x0007, kErrorStatus = 0x40a6;
 using frame = std::array<std::uint8_t, 14>;
 std::uint16_t checksum(const std::uint8_t* bytes, std::size_t size);

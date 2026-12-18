@@ -112,7 +112,7 @@ private:
     bool isAccepting() const;
 
     // 以下函数只由submit(gimbal_command)分发调用，不直接暴露给Web。
-    // initialize/release/enable/recenter/stop/refresh均向gimbal->submit提交离散命令；
+    // initialize/release/enable/recenter/turn_back/stop/refresh均向gimbal->submit提交离散命令；
     // 返回的status/id表示接收结果，后续由云台线程调用HAL执行，再发布完成状态。
 
     // 申请初始化通信。内部云台线程调用HAL initialize，成功后请求三轴零速；
@@ -129,6 +129,9 @@ private:
 
     // 请求回中，内部调用HAL recenter；命令应答不代表机械回中已完成。
     gimbal_command_reply recenterGimbal();
+
+    // 请求前后朝向切换，由云台线程调用HAL turn_back；应答不代表机械完成。
+    gimbal_command_reply turnBackGimbal();
 
     // 请求停止手动移动，内部撤销旧输入并优先处理停止，最终调用HAL stop_motion。
     // 无法打断已发出的串口事务；失败时保留停止未确认，不宣称机械已静止。

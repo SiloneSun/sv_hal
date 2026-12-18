@@ -33,7 +33,8 @@ public:
         return zeros >= expected;
     }
     std::string path;
-    std::atomic<unsigned> zeros{0}, nonzero_yaw{0};
+    std::atomic<unsigned> zeros{0}, nonzero_yaw{0}, turns{0}, centers{0};
+    std::atomic<unsigned> zeros_at_turn{0};
     std::atomic<std::uint16_t> drop{0xffff};
     std::atomic<bool> drop_power_after_enable{false};
 private:
@@ -52,6 +53,8 @@ private:
                 if (value == 2048) { ++zeros; }
                 else if (command == kYawSpeed) { ++nonzero_yaw; }
             }
+            if (command == kCenter && value == kTurnBackParameter) { zeros_at_turn = zeros.load(); ++turns; }
+            if (command == kCenter && value == kRecenterParameter) { ++centers; }
             if (command == kEnable && drop_power_after_enable) { drop = kPowerStatus; }
             if (command == drop) { continue; }
             if (command == kPowerStatus) { value = 1; }
@@ -68,6 +71,21 @@ private:
 }
 int main()
 {
+    {
+        peer device; hal_adaptor::zhiyun_gimbal gimbal(device.path, 100);
+        check(gimbal.capabilities().turn_back && gimbal.turn_back() == hal::CONTROL_INVALID_STATE);
+        check(device.turns == 0 && gimbal.initialize() == 0);
+        check(gimbal.set_velocity({1, 0, 0}) == 0 && gimbal.turn_back() == 0);
+        check(device.turns == 1 && device.centers == 0 && device.zeros_at_turn >= 3);
+        check(!gimbal.status().stop_acknowledged); // 应答不表示机械已停止。
+        check(gimbal.recenter() == 0 && device.centers == 1 && device.turns == 1);
+    }
+    {
+        peer device; hal_adaptor::zhiyun_gimbal gimbal(device.path, 100);
+        check(gimbal.initialize() == 0); device.drop = kCenter;
+        check(gimbal.turn_back() == hal::CONTROL_TIMED_OUT && device.wait_zeros(6));
+        check(device.turns == 1 && gimbal.status().link_fault);
+    }
     {
         peer device; device.drop = kPowerStatus;
         hal_adaptor::zhiyun_gimbal gimbal(device.path, 100);

@@ -6,7 +6,12 @@ using namespace bsp_308g::zhiyun;
 zhiyun_gimbal::zhiyun_gimbal(std::string device, unsigned timeout_ms)
     : path(std::move(device)), timeout(timeout_ms) {}
 zhiyun_gimbal::~zhiyun_gimbal() { deinitialize(); }
-hal::gimbal_capabilities zhiyun_gimbal::capabilities() const { return {}; }
+hal::gimbal_capabilities zhiyun_gimbal::capabilities() const
+{
+    hal::gimbal_capabilities result;
+    result.turn_back = true;
+    return result;
+}
 hal::gimbal_status zhiyun_gimbal::status() const
 {
     std::lock_guard<std::mutex> lock(mutex); return state;
@@ -124,13 +129,22 @@ int zhiyun_gimbal::set_velocity(const hal::gimbal_velocity& speed)
 int zhiyun_gimbal::recenter()
 {
     std::lock_guard<std::mutex> lock(mutex);
+    return change_heading_locked(kRecenterParameter);
+}
+int zhiyun_gimbal::turn_back()
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    return change_heading_locked(kTurnBackParameter);
+}
+int zhiyun_gimbal::change_heading_locked(std::uint16_t parameter)
+{
     if (!state.initialized || state.link_fault || !state.motors_known || !state.motors_enabled) {
         return hal::CONTROL_INVALID_STATE;
     }
     int result = stop_locked();
     std::uint16_t reply = 0;
-    if (!result) { result = exchange(kCenter, 0, reply); }
-    state.stop_acknowledged = false; // 回中可产生机械运动。
+    if (!result) { result = exchange(kCenter, parameter, reply); }
+    state.stop_acknowledged = false; // 回中/回头可产生机械运动。
     if (result) { stop_locked(); }
     return result;
 }

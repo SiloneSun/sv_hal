@@ -93,6 +93,11 @@ int main()
     p = request(9, session + 1, 4); check(control(h, T::vendor, Q::set, p, 64) == hal::CONTROL_INVALID_STATE);
     p = request(9, session, 4); put(p, 26, 1001, 2); check(control(h, T::vendor, Q::set, p, 64) == 0);
     check(control(h, T::vendor, Q::current, p, 64) == 0 && std::int32_t(get(p, 20, 4)) == hal::CONTROL_INVALID_ARGUMENT && app.gimbal.size() == submitted);
+    p = request(12, session, 5); check(control(h, T::vendor, Q::set, p, 64) == 0);
+    check(app.gimbal.back().operation == sx_app::app_gimbal_operation::turn_back);
+    const auto turns_submitted = app.gimbal.size();
+    check(control(h, T::vendor, Q::set, p, 64) == 0 && app.gimbal.size() == turns_submitted);
+    p = request(8, session, 6); check(control(h, T::vendor, Q::set, p, 64) == 0);
     h.control_disconnected(); check(app.gimbal.back().operation == sx_app::app_gimbal_operation::relinquish && app.gimbal.back().token == 123);
     p = request(9, session, 5); check(control(h, T::vendor, Q::set, p, 64) == hal::CONTROL_INVALID_STATE);
     p = request(0, 0, 1); p[63] = 1; check(control(h, T::vendor, Q::set, p, 64) == hal::CONTROL_INVALID_ARGUMENT);

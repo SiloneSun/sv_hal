@@ -8,6 +8,8 @@ namespace sx_app {
 namespace {
 constexpr std::size_t kWireSize = 64;
 constexpr unsigned kTimeUnitUs = 100;
+constexpr unsigned kTurnBackOperation = 12;
+constexpr unsigned kTurnBackCapabilityBit = 7;
 std::uint64_t read_le(const std::uint8_t* p, unsigned count)
 {
     std::uint64_t v = 0;
@@ -138,7 +140,7 @@ int uvc_service::vendor_control(std::uint8_t* data, std::size_t&, bool set)
     const auto op = data[4];
     const auto session = read_le(data + 8, 8);
     const auto request = std::uint32_t(read_le(data + 16, 4));
-    if (!request || op > 11) { return hal::CONTROL_INVALID_ARGUMENT; }
+    if (!request || op > kTurnBackOperation) { return hal::CONTROL_INVALID_ARGUMENT; }
     if (op != 0 && (!control_session || session != control_session)) { return hal::CONTROL_INVALID_STATE; }
     if (op == 0 && session) { return hal::CONTROL_INVALID_ARGUMENT; }
     if (op != 9 && std::any_of(data + 20, data + 28, [](std::uint8_t b) { return b != 0; })) { return hal::CONTROL_INVALID_ARGUMENT; }
@@ -161,7 +163,9 @@ int uvc_service::vendor_control(std::uint8_t* data, std::size_t&, bool set)
             app_gimbal_operation::stop, app_gimbal_operation::initialize, app_gimbal_operation::release,
             app_gimbal_operation::enable, app_gimbal_operation::disable, app_gimbal_operation::recenter,
             app_gimbal_operation::stop, app_gimbal_operation::refresh, app_gimbal_operation::acquire,
-            app_gimbal_operation::input, app_gimbal_operation::relinquish};
+            app_gimbal_operation::input, app_gimbal_operation::relinquish,
+            app_gimbal_operation::stop, // opcode11为缓存查询，不进入命令提交分支。
+            app_gimbal_operation::turn_back};
         command.operation = operations[op]; command.token = control_token;
         if (op == 9) {
             const auto signed_axis = [](const std::uint8_t* p) {
@@ -180,7 +184,7 @@ int uvc_service::vendor_control(std::uint8_t* data, std::size_t&, bool set)
         if (status == 0) {
             const auto reply = app.submit(command); status = reply.status; id = reply.id;
             if (op == 8 && status == 0) { control_token = reply.token; control_sequence = 0; }
-            if (status == 0 && (op == 10 || (op >= 1 && op <= 7))) { control_token = 0; }
+            if (status == 0 && (op == 10 || (op >= 1 && op <= 7) || op == kTurnBackOperation)) { control_token = 0; }
         }
     }
     const auto state = app.query_gimbal_status();
@@ -193,7 +197,8 @@ int uvc_service::vendor_control(std::uint8_t* data, std::size_t&, bool set)
     const unsigned flags = unsigned(state.supported) | (unsigned(state.device.initialized) << 1) |
         (unsigned(state.device.motors_enabled) << 2) | (unsigned(state.busy) << 3) |
         (unsigned(state.device.link_fault) << 4) | (unsigned(state.stop_unconfirmed) << 5) |
-        (unsigned(state.device.motors_known) << 6);
+        (unsigned(state.device.motors_known) << 6) |
+        (unsigned(state.capabilities.turn_back) << kTurnBackCapabilityBit);
     write_le(reply + 44, flags, 4);
     if (op != 9 && op != 11) { SV_LOG_INFO("uvc.control", "XU op=%u request=%u accepted_status=%d id=%llu", op, request, status, (unsigned long long)id); }
     return 0; // USB传输成功；业务接收/执行结果在回复中独立表示。

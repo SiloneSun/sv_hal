@@ -3,7 +3,7 @@
 #include "gimbal_types.h"
 #include <cstdint>
 namespace sx_app {
-enum class gimbal_operation { initialize, release, enable, disable, recenter, stop, refresh };
+enum class gimbal_operation { initialize, release, enable, disable, recenter, stop, refresh, turn_back };
 // App内部云台业务边界；Web/HID/IPC应通过application_control提交App命令。
 class gimbal_control {
 public:

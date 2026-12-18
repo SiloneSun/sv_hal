@@ -18,9 +18,11 @@ public:
     int set_velocity(const hal::gimbal_velocity& speed) override;
     int stop_motion() override;
     int recenter() override;
+    int turn_back() override;
 private:
     int exchange(std::uint16_t command, std::uint16_t parameter, std::uint16_t& reply);
     int stop_locked();
+    int change_heading_locked(std::uint16_t parameter); // 调用者持有mutex。
     mutable std::mutex mutex;
     std::string path;
     unsigned timeout;

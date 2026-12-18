@@ -7,6 +7,7 @@ struct gimbal_velocity { float yaw{0}, pitch{0}, roll{0}; };
 struct gimbal_capabilities {
     float minimum_speed{0.1f}; // 归一化绝对值；更小输入按停止处理。
     bool yaw{true}, pitch{true}, roll{true}, recenter{true};
+    bool turn_back{false}; // 前后朝向切换；未实现的平台默认不支持。
 };
 struct gimbal_status {
     bool initialized{false};
@@ -29,6 +30,7 @@ public:
     // [-1,1]；正负由适配层映射到设备轴方向，不表示度/秒。
     virtual int set_velocity(const gimbal_velocity& speed) = 0;
     virtual int stop_motion() = 0;
+    virtual int turn_back() { return CONTROL_UNSUPPORTED; } // 应答不表示机械动作已完成。
     virtual int recenter() = 0; // 成功仅表示回中命令已收到应答。
 };
 }

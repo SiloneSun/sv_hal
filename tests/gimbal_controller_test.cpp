@@ -11,10 +11,11 @@ namespace {
 void check(bool value) { if (!value) { std::abort(); } return; }
 class fake final : public hal::gimbal_hal {
 public:
-    std::atomic<int> moves{0}, stops{0};
+    std::atomic<int> moves{0}, stops{0}, turns{0};
+    bool supports_turn_back = true;
     std::atomic<bool> fail{false}, block_move{false}, entered{false}, allow_move{false};
     std::atomic<float> last_yaw{0}, last_pitch{0}, last_roll{0};
-    hal::gimbal_capabilities capabilities() const override { return {}; }
+    hal::gimbal_capabilities capabilities() const override { hal::gimbal_capabilities result; result.turn_back = supports_turn_back; return result; }
     hal::gimbal_status status() const override { return state; }
     int initialize() override { state.initialized = true; return 0; }
     int deinitialize() override { state.initialized = false; return 0; }
@@ -30,6 +31,7 @@ public:
     }
     int stop_motion() override { ++stops; state.stop_acknowledged = !fail; return fail ? -9 : 0; }
     int recenter() override { return 0; }
+    int turn_back() override { ++turns; return fail ? hal::CONTROL_IO_ERROR : 0; }
     hal::gimbal_status state;
 };
 void until(const std::function<bool()>& condition)
@@ -51,6 +53,12 @@ void await(sx_app::gimbal_controller& ctrl, std::uint64_t id)
 }
 int main()
 {
+    {
+        auto unsupported = std::make_unique<fake>(); unsupported->supports_turn_back = false;
+        sx_app::gimbal_controller controller(std::move(unsupported));
+        check(controller.submit(sx_app::gimbal_operation::turn_back).status == hal::CONTROL_UNSUPPORTED);
+        controller.close();
+    }
     auto device = std::make_unique<fake>(); auto* observed = device.get();
     sx_app::gimbal_controller ctrl(std::move(device), {20, 100});
     auto request = ctrl.submit(sx_app::gimbal_operation::initialize); check(request.status == 0); await(ctrl, request.id);
@@ -65,6 +73,10 @@ int main()
     check(ctrl.input(next, 1, {0, 1, 0}, 1) == 0);
     request = ctrl.submit(sx_app::gimbal_operation::stop); check(request.status == 0); await(ctrl, request.id);
     check(ctrl.input(next, 2, {1, 0, 0}, 1) != 0);
+    const auto heading_lease = ctrl.acquire(); check(heading_lease != 0);
+    request = ctrl.submit(sx_app::gimbal_operation::turn_back); check(request.status == 0); await(ctrl, request.id);
+    check(observed->turns == 1 && !ctrl.snapshot().owned);
+    check(ctrl.input(heading_lease, 1, {1, 0, 0}, 1) == hal::CONTROL_INVALID_STATE);
     observed->fail = true;
     request = ctrl.submit(sx_app::gimbal_operation::stop); await(ctrl, request.id);
     check(ctrl.snapshot().stop_unconfirmed && ctrl.acquire() == 0);
