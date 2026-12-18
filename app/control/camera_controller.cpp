@@ -8,9 +8,15 @@ namespace {
 bool valid_operation(camera_operation operation)
 {
     switch (operation) {
+    case camera_operation::query_exposure:
+    case camera_operation::set_auto_exposure:
+    case camera_operation::set_exposure_time:
     case camera_operation::test_portrait:
     case camera_operation::test_landscape:
     case camera_operation::test_orientation_release:
+    case camera_operation::request_uvc_keyframe:
+    case camera_operation::start_uvc:
+    case camera_operation::stop_uvc:
     case camera_operation::prepare_preview:
     case camera_operation::start_preview:
     case camera_operation::stop_preview:
@@ -45,7 +51,8 @@ submission camera_controller::submit(const camera_command& command)
     if (command.operation == camera_operation::test_portrait || command.operation == camera_operation::test_landscape ||
         command.operation == camera_operation::test_orientation_release) { return {submission_status::invalid_command, 0}; }
     if (m_snapshot.camera.test_rotation &&
-        (command.operation == camera_operation::prepare_preview || command.operation == camera_operation::prepare_recording ||
+        (command.operation == camera_operation::start_uvc ||
+         command.operation == camera_operation::prepare_preview || command.operation == camera_operation::prepare_recording ||
          command.operation == camera_operation::start_preview || command.operation == camera_operation::start_recording)) {
         return {submission_status::exclusively_owned, 0}; // 先清理仍使用模拟源的残留资源。
     }
@@ -59,7 +66,7 @@ std::optional<std::uint64_t> camera_controller::acquire_session()
     const auto& c = m_snapshot.camera;
     if (!m_snapshot.accepting || m_session_token || !m_next_session_token || m_count ||
         m_snapshot.active_request || m_snapshot.polling_rotation || m_snapshot.state_query_status != 0 ||
-        c.recording_running || c.recording_runtime_active || c.preview_cleanup_required ||
+        c.recording_running || c.recording_runtime_active || c.uvc_resources_present || c.uvc_restore_pending || c.preview_cleanup_required ||
         c.recording_cleanup_required || c.source_restore_pending || c.preview_preparation_restore_pending ||
         c.reconfiguration_status != 0 || c.automatic_reconfiguration_status != 0) { return std::nullopt; }
     m_session_token = m_next_session_token;
@@ -137,7 +144,7 @@ camera_control_snapshot camera_controller::query_status() const
 int camera_controller::release_test_orientation()
 {
     const auto state = m_camera.getStatus();
-    if (state.recording_running || state.recording_runtime_active || state.preview_running || state.preview_runtime_active ||
+    if (state.uvc_resources_present || state.uvc_restore_pending || state.recording_running || state.recording_runtime_active || state.preview_running || state.preview_runtime_active ||
         state.preview_resources_present || state.recording_resources_present || state.source_restore_pending ||
         state.preview_preparation_restore_pending || state.reconfiguration_status != 0) { return hal::CONTROL_WOULD_BLOCK; }
     const int status = m_orientation ? m_orientation->set_test_enabled(false) : hal::CONTROL_OK;
@@ -149,7 +156,7 @@ int camera_controller::apply_test_rotation(hal::display_rotation rotation)
 {
     if (!m_orientation) { return hal::CONTROL_UNSUPPORTED; }
     const auto before = m_camera.getStatus();
-    if (before.recording_running || before.recording_runtime_active) { return hal::CONTROL_WOULD_BLOCK; }
+    if (before.uvc_resources_present || before.uvc_restore_pending || before.recording_running || before.recording_runtime_active) { return hal::CONTROL_WOULD_BLOCK; }
     int status = m_orientation->set_test_enabled(true);
     if (status == 0) { status = m_orientation->set_test_rotation(rotation); }
     if (status != 0) {
@@ -162,12 +169,23 @@ int camera_controller::apply_test_rotation(hal::display_rotation rotation)
     return before.preview_prepared ? m_camera.pollDisplayRotation() : hal::CONTROL_OK;
 }
 
-int camera_controller::execute(const camera_command& command, std::optional<recording_capabilities>& capabilities)
+int camera_controller::execute(const camera_command& command, std::optional<recording_capabilities>& capabilities, std::optional<hal::exposure_status>& exposure)
 {
     switch (command.operation) {
+    case camera_operation::set_auto_exposure: return m_camera.setAutoExposure(command.auto_exposure);
+    case camera_operation::set_exposure_time: return m_camera.setExposureTime(command.exposure_us);
+    case camera_operation::query_exposure: {
+        hal::exposure_status value;
+        const int status = m_camera.queryExposure(value);
+        if (status == 0) { exposure = value; }
+        return status;
+    }
     case camera_operation::test_portrait: return apply_test_rotation(hal::display_rotation::ROTATION_0);
     case camera_operation::test_landscape: return apply_test_rotation(hal::display_rotation::ROTATION_90);
     case camera_operation::test_orientation_release: return release_test_orientation();
+    case camera_operation::request_uvc_keyframe: return m_camera.requestUvcKeyframe();
+    case camera_operation::start_uvc: return m_camera.startUvc(command.uvc);
+    case camera_operation::stop_uvc: return m_camera.stopUvc();
     case camera_operation::prepare_preview: return m_camera.preparePreview();
     case camera_operation::start_preview: return m_camera.startPreview();
     case camera_operation::stop_preview: return m_camera.stopPreview();
@@ -222,11 +240,13 @@ bool camera_controller::process_one()
     }
     int status;
     std::optional<recording_capabilities> capabilities;
-    try { status = execute(command, capabilities); }
+    std::optional<hal::exposure_status> exposure;
+    try { status = execute(command, capabilities, exposure); }
     catch (...) { status = hal::CONTROL_INVALID_STATE; }
     publish_state();
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        m_records[slot].result.exposure = exposure;
         m_records[slot].result.capabilities = std::move(capabilities);
         m_records[slot].result.camera_status = status;
         m_records[slot].result.state = request_state::completed;

@@ -1,5 +1,6 @@
 #include "utils/logging.h"
 #include "linux_fb.h"
+#include "preview_layout.h"
 #include "rgb_utils.h"
 // 显示设备及 BGR666 约定参考 sv_stream_demo/camera/fb/sv_linux_fb.cpp。
 // 本类独立实现资源和线程管理，不引入原模块的项目 IPC 逻辑。
@@ -205,6 +206,13 @@ void linux_fb::log_recovery_frame(const char* stage) const
     return;
 }
 
+bool linux_fb::set_presentation_rotation(unsigned rotation)
+{
+    if (rotation != 0 && rotation != 90 && rotation != 180 && rotation != 270) { return false; }
+    m_presentation_rotation.store(static_cast<int>(rotation));
+    return true;
+}
+
 bool linux_fb::display(const mem_pool::buf_ptr& buffer)
 {
     // 复用 SEE0115 的颜色转换；目标 vector 保留容量供后续帧复用。
@@ -223,19 +231,36 @@ bool linux_fb::display(const mem_pool::buf_ptr& buffer)
     }
     auto* page = m_mapping + static_cast<std::size_t>(variable.yoffset) * m_fixed.line_length;
     std::memset(page, 0, static_cast<std::size_t>(page_bytes));
-    const bool rotate = m_width > variable.xres || m_height > variable.yres;
-    const auto display_width = rotate ? m_height : m_width;
-    const auto display_height = rotate ? m_width : m_height;
-    const auto left = (variable.xres - display_width) / 2;
-    const auto top = (variable.yres - display_height) / 2;
-    for (std::uint32_t y = 0; y < m_height; ++y) {
-        for (std::uint32_t x = 0; x < m_width; ++x) {
-            // 横向图像按逆时针 90 度映射到本板竖向显存；不改变上游像素。
-            const auto dx = left + (rotate ? y : x);
-            const auto dy = top + (rotate ? m_width - 1 - x : y);
-            const auto* source = m_converted.data() + (static_cast<std::size_t>(y) * m_width + x) * 3;
-            auto* target = page + static_cast<std::size_t>(dy) * m_fixed.line_length + dx * 3;
-            std::memcpy(target, source, 3);
+    const int requested = m_presentation_rotation.load();
+    if (requested >= 0) {
+        preview_layout layout;
+        if (!fit_preview(m_width, m_height, variable.xres, variable.yres,
+                         static_cast<unsigned>(requested), layout)) { return false; }
+        for (std::uint32_t y = 0; y < layout.height; ++y) {
+            for (std::uint32_t x = 0; x < layout.width; ++x) {
+                std::uint32_t sx, sy;
+                if (!preview_source_pixel(layout, x, y, sx, sy)) { return false; }
+                const auto* source = m_converted.data() + (static_cast<std::size_t>(sy) * m_width + sx) * 3;
+                auto* target = page + static_cast<std::size_t>(layout.top + y) * m_fixed.line_length +
+                    static_cast<std::size_t>(layout.left + x) * 3;
+                std::memcpy(target, source, 3);
+            }
+        }
+    } else {
+        // 无呈现控制的旧调用方保持原行为，不擅自改变图像方向。
+        const bool rotate = m_width > variable.xres || m_height > variable.yres;
+        const auto display_width = rotate ? m_height : m_width;
+        const auto display_height = rotate ? m_width : m_height;
+        const auto left = (variable.xres - display_width) / 2;
+        const auto top = (variable.yres - display_height) / 2;
+        for (std::uint32_t y = 0; y < m_height; ++y) {
+            for (std::uint32_t x = 0; x < m_width; ++x) {
+                const auto dx = left + (rotate ? y : x);
+                const auto dy = top + (rotate ? m_width - 1 - x : y);
+                const auto* source = m_converted.data() + (static_cast<std::size_t>(y) * m_width + x) * 3;
+                auto* target = page + static_cast<std::size_t>(dy) * m_fixed.line_length + dx * 3;
+                std::memcpy(target, source, 3);
+            }
         }
     }
     variable.activate = FB_ACTIVATE_NOW;

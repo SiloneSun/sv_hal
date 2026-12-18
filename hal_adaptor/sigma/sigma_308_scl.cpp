@@ -12,6 +12,8 @@ namespace {
 constexpr std::uint32_t kRealtimeOutputCount = 2;
 constexpr std::uint32_t kRdmaOutputCount = 1;
 constexpr std::uint32_t kRealtimeHwscl2Port = 1;
+// 本板屏幕安装方向补偿，仅用于预览分支（realtime SCL输出口1）。
+constexpr std::uint32_t kPreviewPresentationPort = 1;
 
 std::uint32_t output_count(hal::node_id id)
 {
@@ -132,6 +134,15 @@ std::int8_t sigma_308_scl::init()
         }
         // 有效尺寸不扩大到 32 对齐；硬件仍可能存在 stride/padding。
         output->set_align_32(false);
+        if (m_id == kRealtimeSclId && port == kPreviewPresentationPort) {
+            if (output->get_enable()) { return hal::CONTROL_INVALID_STATE; }
+            // 通过sv_port_out公开接口转发到sv_scl，不能直接调用protected方法。
+            // sv_scl在未使能时先保存方向标志，但返回false表示未立即写硬件。
+            // 此处只预配置；后续enable_out_port会将缓存mirror/flip一起写入SDK，
+            // 不为安装补偿提前使能输出，不修改录像/UVC所在的RDMA SCL口0。
+            (void)output->set_mirror(true);
+            (void)output->set_flip(true);
+        }
     }
     m_resource = std::move(resource);
     m_bsp = std::move(scl);

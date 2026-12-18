@@ -15,6 +15,7 @@ public:
     ~sigma_308_venc() override;
     std::int32_t get_supported_profiles(std::vector<hal::venc_profile>& profiles) const override;
     std::int32_t set_config(const hal::venc_config& config) override;
+    std::int32_t request_keyframe() override;
     std::int8_t init() override;
     std::int8_t deinit() override;
     std::int8_t start() override;

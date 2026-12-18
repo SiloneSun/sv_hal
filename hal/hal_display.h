@@ -47,6 +47,11 @@ public:
     virtual std::int32_t get_recommended_input_size(display_size&) const
     { return CONTROL_UNSUPPORTED; }
 
+    // 只改变显示端呈现：按方向等比例内接、居中留黑，不改上游媒体或编码配置。
+    // 允许运行中调用，实现负责与显示线程同步；失败保留原呈现。
+    virtual std::int32_t set_presentation_rotation(display_rotation)
+    { return CONTROL_UNSUPPORTED; }
+
 protected:
     hal_display(std::uint32_t inputs, std::uint32_t outputs) : node(inputs, outputs) {}
 };

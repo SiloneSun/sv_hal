@@ -7,6 +7,7 @@
 #include <linux/fb.h>
 #include <thread>
 #include <chrono>
+#include <atomic>
 
 namespace bsp_308g {
 
@@ -18,6 +19,7 @@ public:
     ~linux_fb() override;
     bool init();
     bool deinit();
+    bool set_presentation_rotation(unsigned rotation);
     // 本地 BSP 提供返回结果的启停入口，adaptor 可直接反馈线程启动失败。
     bool start() override;
     bool stop() override;
@@ -32,6 +34,8 @@ private:
     bool display(const mem_pool::buf_ptr& buffer);
     bool geometry_valid(const fb_var_screeninfo& variable) const;
     void log_recovery_frame(const char* stage) const;
+    // 每帧只读取一次；App设置不与像素写入竞争，不停显示线程。
+    std::atomic<int> m_presentation_rotation{-1}; // -1保留未设置时的旧呈现策略。
     std::string m_path;
     int m_fd = -1;
     std::uint8_t* m_mapping = nullptr;

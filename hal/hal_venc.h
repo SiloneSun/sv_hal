@@ -60,6 +60,8 @@ public:
     // 不支持的编码/码率控制组合返回 UNSUPPORTED，不得静默替换配置。
     // 成功后调用 update_config 保存已接受值；失败保持原配置。
     virtual std::int32_t set_config(const venc_config& config) = 0;
+    // 运行中请求后续关键帧；成功仅表示请求被转发，不证明已产生IDR。
+    virtual std::int32_t request_keyframe() { return CONTROL_UNSUPPORTED; }
     // 创建后可查询默认值；set_config 成功后查询最后一次接受的配置。
     // 返回副本，不向 app 暴露内部配置的可修改引用。
     std::int32_t get_config(venc_config& config) const

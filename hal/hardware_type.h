@@ -13,6 +13,7 @@ namespace hal {
         HW_TYPE_FRAME_SINK,
         HW_TYPE_LINUX_FB,
         HW_TYPE_BITSTREAM_SINK,
+        HW_TYPE_UVC_SINK,
         // 其他硬件类型...
     };
    

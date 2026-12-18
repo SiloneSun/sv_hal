@@ -30,5 +30,6 @@ int main()
     check(hal::make_node_name(hal::HW_TYPE_LINUX_FB, 0) == "linux_fb_0", "display name");
     check(hal::make_node_name(hal::HW_TYPE_BITSTREAM_SINK, 0) == "bitstream_sink_0",
           "bitstream sink name");
+    check(hal::make_node_name(hal::HW_TYPE_UVC_SINK, 0) == "uvc_sink_0", "UVC identity");
     return 0;
 }

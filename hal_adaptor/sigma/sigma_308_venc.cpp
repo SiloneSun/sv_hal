@@ -66,6 +66,16 @@ std::int32_t sigma_308_venc::set_config(const hal::venc_config& config)
     return hal::CONTROL_OK;
 }
 
+std::int32_t sigma_308_venc::request_keyframe()
+{
+    if (!m_bsp || !m_active) { return hal::CONTROL_INVALID_STATE; }
+    hal::venc_config config;
+    get_config(config);
+    if (config.codec != hal::video_codec::H264) { return hal::CONTROL_UNSUPPORTED; }
+    m_bsp->request_idr(); // 原接口无返回值；不宣称硬件已生成IDR。
+    return hal::CONTROL_OK;
+}
+
 std::int8_t sigma_308_venc::init()
 {
     if (m_bsp) { return hal::CONTROL_OK; }

@@ -340,7 +340,7 @@
 ## 19. 308G Sensor → ISP 逻辑连接与实际绑定分离（2026-12-10）
 
 - 已确认方向：HAL/adaptor 的逻辑连接不要求立即建立底层硬件绑定。308G 的 Sensor → ISP 在 prepare 阶段仅登记连接和输入规格，由 sigma_308_sensor 的 start/start_with 调用原 sv_vif::connect_next 建立实际绑定。不能为实现 prepare/start 分离而让 ISP 直接操作 VIF 输出。
-- 当前实现：Sensor 保存下游节点标识与 BSP 输入端点，ISP 通过平台私有 prepare_input/release_input 保存弱上游引用。prepare_input 不调用底层 connect、不伪造 sv_port_in::m_connect_port，只登记输入来源和帧率。2026-12-11 调整：ISP 输出在 connect_next 请求对应口时，由 prepare_output 按该口配置计算尺寸与帧率，不再提前遍历全部输出口。当前仅实现固定 180 度、无裁切的规格；同一输出口多个下游共享规格，不重复覆盖，独立裁切/缩放尚未实现。未连接输出的 HAL 媒体查询返回无效状态，查询和清理不创建闲置输出口。此缓存是准备配置，不是已出流或硬件生效的证明。
+- 当前实现：Sensor 保存下游节点标识与 BSP 输入端点，ISP 通过平台私有 prepare_input/release_input 保存弱上游引用。prepare_input 不调用底层 connect、不伪造 sv_port_in::m_connect_port，只登记输入来源和帧率。2026-12-11 调整：ISP 输出在 connect_next 请求对应口时，由 prepare_output 按该口配置计算尺寸与帧率，不再提前遍历全部输出口。当前ISP不旋转、不裁切（2026-12-18将安装补偿移至预览SCL口）；同一输出口多个下游共享规格，不重复覆盖，独立裁切/缩放尚未实现。未连接输出的 HAL 媒体查询返回无效状态，查询和清理不创建闲置输出口。此缓存是准备配置，不是已出流或硬件生效的证明。
 - preview_isp 不再重写输入 connect_up/disconnect_up，不再调用 MI_VIF_EnableOutputPort，也不维护 VIF 恢复标志。真实绑定复用公共 sv_element，ISP 仍维护自身 IQ 线程；ISP start 允许输入尚未实际绑定，不能同步等待出帧而阻塞随后启动 Sensor。
 - 首次 start 由 sv connect 完成输出属性配置和绑定，再执行原 VIF start；重复 start 不重复绑定。stop 复用原 VIF stop 关闭输出，保留底层绑定和逻辑登记；下一次 start 由 VIF 自己恢复输出。release 在节点停止、IQ 线程退出后拆除实际绑定并清除登记。
 - start 绑定失败时关闭 VIF，已成功的绑定作为已申请资源保留，直到失败后的 release 清理；这不是立即撤销所有硬件绑定的承诺。HAL 原有 runtime_failed 规则要求 release 后重新 prepare。原 sv_graph 不返回 VIF 启停结果、原 sv_port_in 拆链不透传 MI 解绑失败的限制仍存在，不宣称底层错误已全部捕获。
@@ -968,3 +968,83 @@
 - App状态查询接口统一使用query_camera_status、query_gimbal_status、query_test_status命名，明确表示查询状态；避免在相机业务接口中用snapshot表达状态查询而与拍照混淆。本次仅调整接口和调用名称，不修改状态数据类型、HTTP路径或运行行为。
 
 - 相机内部camera_control及camera_controller的状态查询统一使用query_status()，App入口query_camera_status()向下调用它；同步测试执行器、接口替身和生命周期用例。状态结构camera_control_snapshot及内部缓存变量保持不变，本轮不改云台模块的同名方法。
+
+## 28. 可选SNH/1 USB HID前端（2026-12-17）
+
+- 用户确认增加与独立电脑端sn_webhid匹配的设备端HID协议。电脑端代码仍独立于本仓库；设备端`app/hid`只借用application_control提交App命令及查询结果/状态，不包含camera/gimbal控制器、HAL实现或平台协议，不修改sv_stream_demo、sv_element和USB驱动。
+- 参考HidService的“收发回调→协议分发→应答”职责划分，但旧HidService实际走ttyGS0/ACM；本实现使用`/dev/hidg0`的原生HID报告，不直接移植旧AA BB CC协议。核对本项目内核f_hid.c原样读写报告后，设备端按64字节处理：首字节Report ID=AA，后63字节为SNH/1数据；上位机WebHID的API独立传Report ID。实际板端端点组合、Windows与USB收发仍需上板确认。
+- SNH/1：固定SN标识、版本1、请求/应答类型、命令、32位请求号/会话、分包序号/总数/长度、42字节载荷、CRC16/XMODEM；字段小端，JSON为UTF-8。单消息最大16KiB、最多391份报告、16条重组记录、2秒重组总期限；重复分包不延长期限，冲突/CRC/长度/填充错误不执行命令。
+- app_endpoint经系统随机种子派生非0会话，每次成功hello都轮换。浏览器关闭HID句柄不一定产生USB断开，所以不能只在进程启动时设固定会话；新hello归还本HID旧凭据，清空旧重组/编号记录，允许主机请求号重新从1开始。此会话是隔离机制，不是认证或加密。
+- 会话内请求号单调递增；最近64条缓存完整请求与应答，完全相同的重复请求只回已有结果，不重复执行业务或续期。编号冲突拒绝；缓存淘汰后仍按最高已接收编号拒绝旧请求，不因淘汰允许旧动作重新执行。先登记请求再进入业务，异常时也不重做可能已执行的动作。
+- 首版映射hello、status、camera、cameraResult、gimbal，与上位机已实现目录一致。相机只接预览/默认参数录像四阶段，异步结果保留queued/executing/completed/cancelled语义；cameraResult仅查询本HID会话提交的相机编号。状态来自App缓存，查询失败返回错误，不伪造就绪。云台初始化/电机/回中等仍经App业务函数，摇杆只接受本HID申请所得凭据、正整数安全序号、有限归一化轴值与速度。
+- HID重连、写失败和停止只归还本会话持有的摇杆凭据，不用全局停止误伤其他前端；主动stop命令沿用App全局停止语义。旧凭据归还不会停止新控制者。App本身的100ms更新/500ms有效期保持，断线或页面失效后的最终停速仍由板端App有效期保护，不能宣称机械已停止。
+- cJSON 1.7.19本地原样保存于third_party/cjson（MIT），仅可选HID模块依赖；CMake/SDK均设CJSON_NESTING_LIMIT=16。上层只接受最多16字段平面请求对象，严格检查字符串/Unicode转义和JSON数字语法，拒绝重复键、嵌入/转义NUL、未转义控制字符、非法UTF-8、非有限数和多余字段；不支持任意平台透传，不向HAL传播JSON类型。
+- hid_service持有独立收发线程，POSIX节点采用非阻塞打开和协作式独占锁，节点未出现时每秒等待重试。读取/写入poll切片50ms，整条应答写入期限1秒；短报告丢弃，报告短写作为连接故障，不按字节流跨报告拼接。停止通知重试等待并join；所有协议前端先停，再由原主线程完成测试清理并关闭App/相机。服务存活不等于USB已连接或握手成功。
+- 构建开关SV_HAL_ENABLE_HID独立于SV_HAL_ENABLE_WEB，关闭时排除HID源码及cJSON；hal_build.sh纳入SV_HAL_ENABLE_HID=1并保留注释。运行时SV_HAL_HID_ENABLE=0可禁用，SV_HAL_HID_DEVICE可改/dev下节点。程序只等待节点，不自行运行gadget脚本、不切换USB模式、不启动UVC送帧，也不修改网络。UVC+HID模式4需用户另行配置，RNDIS切断意味着Web/Telnet会断开。
+- 新增协议、App边界和服务线程C++用例，覆盖固定主机向量、CRC/分包边界、重放/淘汰、字段/会话/控制权、异步结果、节点晚出现和写阻塞时退出。按规则未编译、未执行C++/HTTP、未上板；仅进行了上位机TS编码与独立Python/固定C++测试向量的字节核对、页面Node回归、构建/依赖/脚本静态检查，不能把这些描述为C++协议实现或USB硬件已验证。
+
+
+## 29. UVC设备端：已确认目标（2026-12-17）
+
+- 用户确认先支持 sv_hal 板端 UVC，MJPEG 与 H.264 两种格式均纳入目标，由主机协商选择当前格式；上位机后续使用独立 guvcview 项目。本轮不增加 Web 支持、不启用 RNDIS；不删除现有 Web/HID 代码，HID 排查暂停。
+- 支持 UVC 与本地预览共存；308G 上 UVC 与本地录像互斥。主机请求拉流时，允许释放已准备但尚未开始的录像预热资源；若录像已经运行，则拒绝 UVC 拉流，不自动中断录像。App 串行协调业务，adaptor/BSP 校验实际资源冲突。
+- UVC 业务控制仍通过 App 公共入口执行，视频数据独立传输，不把 USB 报文、实体编号和 SDK 类型写入 camera 的通用接口。参考 PocketManager，但不包含或链接 sv_stream_demo 源码。
+- 用户补充确认四阶段恢复：UVC 准备失败时尝试恢复接管前的录像预热；`stopUvc()` 仅停流、保留 UVC 资源并继续与录像互斥；`releaseUvc()` 成功后恢复预览所需配置，不自动重新准备录像。用户须再次调用 `prepareRecording()`；UVC 释放失败或存在清理/恢复遗留时拒绝录像准备，重复调用防护不能代替实际资源检查。
+- 当前仍处于具体设计阶段，未实现 UVC。规格表、资源回退与恢复、线程退出以及标准控制/XU 接入方式见设计提案 `/home/sunxilong/work/tftp/my_doc/my_documents/sx_works/2026-12-17-sv_hal-UVC设备端设计.md`，其中待审阅细节不能当作已经确认或已经实现的规则。
+
+
+### 29.1 UVC视频首版代码接入（2026-12-17，未编译/未上板）
+
+- 新增`hal/hal_uvc.h`的协议无关规格、设备服务/事件接口和UVC码流消费者，新增`HW_TYPE_UVC_SINK`及身份名称。factory按默认逻辑身份创建服务；同一工厂的服务与sink共享平台上下文，不用App全局裸指针。其他平台明确不支持。
+- camera增加prepareUvc/startUvc/stopUvc/releaseUvc及关键帧请求；通过独立`uvc`功能申请Sensor/ISP、SCL实例1、VENC及UVC sink，与预览共享公共源。录像运行拒绝；未运行预热可接管；准备失败保留快照恢复原模式、预览和录像配置；正常release不重建旧预热。失败清理记录阻止录像准备，重复release可重试。
+- UVC有资源期间冻结自动预览重配，保持主机协商尺寸；release后按最新方向恢复，缺少方向/尺寸建议能力时恢复接管前预览基线。相机测试会话不能获取已由UVC持有的资源。本阶段没有增加网页按钮或HID命令。
+- `app/uvc`只借用application_control和HAL设备接口；回调登记目标，主线程tick提交并查询相机命令结果。超时/关闭产生新的目标代次，旧请求完成后补偿release；满队列保留停止待办。settled只表示事务结束，不代表硬件清理成功；join汇总清理失败，camera仍保留可重试记录。
+- 308G新增`bsp/308g/uvc`与`hal_adaptor/sigma/uvc`。有界队列限制4帧/12MiB，平台缓冲共享持有，MMAP复制检查实际容量；MJPEG丢弃旧完整帧，H264溢出后等待同一访问单元含SPS/PPS的IDR，主线程请求关键帧，不能宣称请求已产生IDR。
+- 核对发现公共SS_UVC忽略启动回调失败、DISCONNECT不触发App停流、部分缓冲/线程失败未处理，因此本项目独立维护`bsp/308g/uvc/sdk`局部副本，`SOURCE.json`记录原始路径/校验值。修正App完成后才启USB、断连收尾、实际缓冲数、格式验证和线程创建状态；不修改公共SDK、不链接公共ss_uvc。当前拒绝标准业务控制、XU和STILL拍照，未接入的SDK示例控制/固件更新不当作可用业务。
+- SDK及独立部署脚本当前列出MJPEG/H264各5档：720x1280、1080x1920、1280x720、1920x1080、3840x2160，30fps；描述符与本地表已静态核对，但USB带宽、4K/MJPEG稳定性尚未确认，不承诺所有声明档位已可用。
+- 新增SV_HAL_ENABLE_UVC；SDK make及CMake关闭时排除UVC服务/平台源码。本轮hal_build.sh选择UVC=1、WEB=0、HID=0，main只开本地预览、不预热录像。`resources/sv_hal_uvc_configfs.sh`为独立SDK脚本副本，手动无参配置纯UVC，会断开旧USB网络；main不执行脚本。默认自动识别UVC输出节点，可用SV_HAL_UVC_DEVICE指定路径。
+- 已补充camera_lifecycle、node_identity及uvc_frame_queue/uvc_service测试源码，覆盖接管/回退、互斥、预览恢复重试、队列溢出和退出时在途请求。仅进行静态差异、脚本语法、表一致性及源码审查；未编译、未运行C/C++测试、未上板，仍须Docker编译及实际MJPEG/H264验收。
+
+
+### 29.2 UVC prepared含义修正（2026-12-18，替代第29/29.1节对应旧生命周期）
+
+- 用户确认：prepared表示此阶段能预先申请的资源已准备；对UVC不表示视频尺寸已选定。308G prepare对应初始化UVC框架、注册平台回调等工作，不申请或锁定Sensor/VENC规格。SDK细节仅由adaptor/BSP执行，不能要求camera预先确定UVC尺寸。
+- `app/uvc/uvc_service::prepareUvc(path)`不接收视频规格，只请求HAL设备prepare。返回OK表示请求接收，`preparation_status()`区分WOULD_BLOCK（等待节点/初始化中）、OK（框架实际就绪）及失败；main不能把创建后台线程成功当作prepared。服务已prepared时，未拉流不会阻止预览旋转或本地录像预热。
+- 主机选定规格后，通过App提交`camera_operation::start_uvc`，按值携带uvc_stream_config；camera::startUvc(config)内部申请与启动本次视频链路。原公开prepareUvc(config)收为私有prepareUvcStream，原视频资源标志改名uvc_stream_resources_ready；不将它作为USB服务prepared状态。
+- 主机停流经App调用camera::stopUvc，停止并撤回本次视频资源，恢复预览所需Sensor方向；不关闭平台框架、注销回调或清除服务prepared。再次拉流可选择另一组规格。该规则取代此前“stop保留固定规格视频资源、release后才恢复Sensor”的描述。
+- 服务释放由main先beginReleaseUvc，持续tick/执行相机命令至settled，再releaseUvc等待HAL设备退出。清理失败返回错误，不宣称已释放；成功后同一服务对象可再次prepare，重复prepare/release不重复注册或释放。主机停流与释放USB服务是不同操作。
+- 视频链路启动失败的事务回退快照保留到start成功；内部资源申请成功但实际启动失败，同样尝试恢复原录像预热，不能过早丢弃旧配置。恢复失败保留可重试记录。
+- 本轮修改生命周期及命名，不声称已经实现录像/UVC运行期间预览独立旋转适配；该能力仍需单独实现。录像prepared跨Sensor切换及stop后方向协调沿用现有实现，后续按用户六点要求继续核对。
+- 同步main、HAL、308G adaptor/BSP、App控制器/可用性及camera_lifecycle/uvc_service测试源码。助手未本机编译或运行C++测试；仅静态检查。本轮之前用户已在板端确认UVC可发现、横向4K在竖屏下预览等比例留黑边，不能当作本轮生命周期修改已上板通过。
+
+
+### 29.3 编码运行期间预览方向适配（2026-12-18，未编译/未上板）
+
+- 用户反馈UVC拉流期间从竖屏拨到横屏，屏幕仍按旧竖向布局显示。源码原因：pollDisplayRotation在UVC持有资源时直接退出；linux_fb仅按输入宽高是否超面板推测旋转，未接收实际屏幕方向。该行为与用户要求不符，本节替代29.1中“UVC资源存在时冻结全部预览适配”的限制。
+- HAL显示接口新增set_presentation_rotation：只控制显示端等比例内接、居中黑边和方向补偿，不改变上游media info、SCL尺寸、Sensor或编码规格。默认不支持；308G adaptor转给本地linux_fb，原子保存方向，显示线程每帧读取一次。实际屏幕方向仍由App查询，BSP不新增一套屏幕状态轮询。
+- camera在UVC/录像运行时继续读取方向并调用显示呈现接口，随后返回，不进入原pipeline重配置路径。正常无活跃编码时沿用已有Sensor选择/预览缩放流程；存在UVC回退或预览恢复遗留时不越过恢复屏障。显示呈现失败反馈错误，保留原显示配置，后续可重试，不停止编码。
+- BSP新增preview_layout.h/.cpp计算逻辑屏幕内接尺寸和逆向旋转采样。0/90/180/270均有像素映射；本板实际方向仍只报告0/90。每帧清黑目标显存页后按既有stride写入，保持双页显示规则，不镜像、不裁切主体。接口未调用时保持旧显示策略。
+- 本版复用固定的SCL预览输入，不暂停pull或重绑链路。显示线程对现有低分辨率预览进行最近邻软件缩放；从小预览放大可能降低清晰度，增加的CPU负载须上板评估。后续若优化硬件预览分辨率，必须另行保证编码公共源与运行申请不受影响。
+- 新增preview_layout_test，覆盖竖屏横向源大黑边、横屏显示面积、竖向源侧边布局、四方向角点/全像素边界及非法输入；camera_lifecycle增加UVC/录像运行期间方向变化、显示失败重试、固定Sensor/编码对象及零上游启停/重配事件断言。旧“录像运行时旋转必返回WOULD_BLOCK”的用例改为验证只更新显示。
+- 修改camera.cpp、HAL显示接口、308G显示adaptor和linux_fb、CMake及测试源码；SDK make自动收集本地BSP新helper。仅静态差异、接口引用和独立几何算式核对，未编译、未运行C++测试、未上板。不能把软件代码完成当作板端无丢帧/无CPU影响已验证。
+
+
+### 29.4 UVC基础曝光与云台控制（2026-12-18，设备端未编译/未上板）
+
+- 用户确认基础ISP通路先接自动/手动曝光和曝光时间；标准CT控制承载曝光，Customer XU承载云台。电脑端为独立guvcview项目，不接Web/RNDIS，不引入两个项目间的源码/构建依赖。
+- 协议适配只借用application_control提交命令及查询结果。camera主线程访问HAL ISP；SDK事件线程不得直接操作camera、gimbal_controller或平台ISP。云台仍由App独立执行线程处理串口。
+- HAL曝光时间为微秒，UVC Exposure Time Absolute为100微秒单位；308G只在ISP运行且IQ就绪后接受控制。手动曝光前必须切手动模式，当前模式及曝光从SDK实际读取；范围为100微秒至当前帧周期内按100微秒向下对齐的最大值。首版UVC默认手动时间策略为10毫秒（受最大值限制），自动模式映射Aperture Priority=8，Manual=1。
+- 部署脚本在USB绑定前通过可写bmControls声明CT AE mode/exposure absolute，清除未实现的PU控制；缺少节点或写失败中止配置。不能沿用旧脚本描述符而声称PC标准控件必然出现，无需修改内核。
+- 本地SDK有界回调仅在SET DATA完整到达后执行业务；长度、接口、方向、selector校验失败则拒绝。每次新SETUP清除旧待处理状态，DATA只消费一次，标准曝光同步等待App完成（800毫秒），超时不重发、不当作未执行。
+- SVC1固定64字节，小端、版本标识、随机非零会话、单调32位请求号；最近一次相同请求只回缓存，不重复执行或续期；其他旧号拒绝。hello更换会话并归还旧云台凭据。断线/服务关闭只归还本协议拥有的凭据，不用全局停止误伤其他前端；显式STOP保留App全局停止语义。此会话不提供认证。
+- guvcview独立GTK页和后台USB线程，按所选视频节点的bus/device及GUID寻找XU，再校验长度/能力/版本；不直接固定使用unit2控制任意摄像头。方向按住期间每100毫秒发送新的输入，松开、失焦、页隐藏、切换设备和退出归还凭据；GTK心跳250毫秒失效停止续期，App500毫秒输入超时机制保留。
+- 云台接收状态与异步完成状态分开显示，每500毫秒读取App缓存；缓存不是连续机械测量，停止应答不保证机械已静止。首次需要依次连接、初始化、电机使能后才可取得方向控制权。
+- 新增设备端uvc_controls_test源码；按项目规则未编译/执行。guvcview本机build/install及独立USB报文模拟测试已通过；真实USB控制、曝光效果和云台动作仍待上板验证。
+
+
+### 29.5 屏幕安装补偿位置调整（2026-12-18，未编译/未上板）
+
+- 用户明确要求adaptor层ISP不再旋转180°；sigma_308_isp创建通道使用rotate_none，镜像/翻转保持关闭。此前公共ISP固定180°的说明由本节替代，录像/UVC获得未做屏幕安装补偿的图像。
+- 仅realtime SCL（逻辑实例0、平台Dev0）输出Port1用于预览安装补偿，mirror=true及flip=true；RDMA SCL（实例1、平台Dev1）Port0的录像/UVC分支保持原方向。补偿固定在adaptor，不上移camera/HAL，不修改sv_element。
+- SCL初始化时通过sv_port_out公开set_mirror/set_flip接口转发，不能从adaptor直接调用sv_scl受保护的set_outport_mirror/set_outport_flip；在输出尚未使能的前提下保存端口mirror/flip；sv_scl对应setter先保存缓存，再因未使能返回false，此阶段不把它视为硬件已写入。实际enable_out_port统一写入SDK输出参数。stop/start及尺寸重配沿用缓存，deinit后新建时重新设置。
+- 不改framebuffer原有横竖屏呈现逻辑；本轮仅静态核对配置位置及git diff --check，按用户规则不编译。需上板验证预览、录像、UVC方向以及旋转/重启后的预览补偿。

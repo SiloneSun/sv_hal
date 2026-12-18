@@ -15,6 +15,10 @@ public:
         isp_rotate rotate);
     ~preview_isp() override;
 
+    // 独立于原IQ缓存：直接读取/写入当前平台曝光，控制线程串行调用。
+    int query_exposure(bool& automatic, std::uint32_t& us);
+    int set_auto_exposure(bool automatic);
+    int set_exposure_time(std::uint32_t us);
     bool start() override;
     bool stop() override;
 

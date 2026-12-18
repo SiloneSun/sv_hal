@@ -5,6 +5,7 @@
 #include "hal/hal_sensor.h"
 #include "hal/hal_scl.h"
 #include "recording_config.h"
+#include "hal/hal_uvc.h"
 #include <optional>
 #include <string>
 
@@ -13,6 +14,14 @@ namespace sx_app {
 struct camera_status {
     bool orientation_test_supported{false}; // controller合并可选平台测试能力，不由camera操作BSP。
     std::optional<hal::display_rotation> test_rotation;
+    bool uvc_stream_resources_ready{false}; // 仅本次视频链路，不表示USB服务prepared。
+    bool uvc_running{false};
+    bool uvc_resources_present{false};
+    bool uvc_runtime_active{false};
+    bool uvc_cleanup_required{false};
+    bool uvc_restore_pending{false};
+    int uvc_cleanup_status{0};
+    std::optional<hal::uvc_stream_config> uvc;
     bool preview_prepared{false};
     bool preview_running{false};
     bool recording_prepared{false};

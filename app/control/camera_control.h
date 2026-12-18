@@ -2,6 +2,7 @@
 #define SX_APP_CAMERA_CONTROL_H
 
 #include "app/camera/camera_status.h"
+#include "hal/hal_isp.h"
 #include <cstddef>
 #include <array>
 #include <cstdint>
@@ -16,7 +17,8 @@ enum class camera_operation {
     prepare_preview, start_preview, stop_preview, release_preview,
     prepare_recording, start_recording, stop_recording, release_recording,
     retry_reconfiguration, query_recording_capabilities,
-    test_portrait, test_landscape, test_orientation_release // 仅持有独占会话的测试入口可提交。
+    test_portrait, test_landscape, test_orientation_release, // 仅持有独占会话的测试入口可提交。
+    start_uvc, stop_uvc, request_uvc_keyframe, query_exposure, set_auto_exposure, set_exposure_time
 };
 constexpr std::array<camera_operation, 10> kCameraOperations{{
     camera_operation::prepare_preview, camera_operation::start_preview,
@@ -41,6 +43,9 @@ struct camera_command {
     camera_operation operation{camera_operation::stop_preview};
     recording_request recording; // 仅prepare_recording使用，按值复制用户意图。
     recording_capability_query capability_query; // 仅query_recording_capabilities使用。
+    hal::uvc_stream_config uvc; // 仅start_uvc使用；由主机协商后按值提交。
+    bool auto_exposure{true}; // 仅set_auto_exposure使用。
+    std::uint32_t exposure_us{0}; // 仅set_exposure_time使用，微秒。
 };
 enum class submission_status { accepted, queue_full, closed, invalid_command, id_exhausted, exclusively_owned };
 struct submission {
@@ -54,6 +59,7 @@ struct camera_result {
     request_state state{request_state::queued};
     std::optional<int> camera_status; // 仅completed有值；0表示业务执行成功。
     std::optional<recording_capabilities> capabilities; // 仅能力查询成功时发布。
+    std::optional<hal::exposure_status> exposure;
 };
 struct camera_control_snapshot {
     bool accepting{true};
