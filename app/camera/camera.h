@@ -11,6 +11,8 @@
 #include "hal/hal_sensor.h"
 #include "hal/hal_scl.h"
 #include "hal/hal_display.h"
+#include "hal/hal_uvc.h"
+#include "hal/hal_isp.h"
 
 namespace hal {
 class node_factory;
@@ -58,8 +60,31 @@ public:
     // 停止录制并完成文件收尾，保留资源供下一次 start。
     int stopRecording();
     int releaseRecording();
+    // UVC服务prepare不在此申请视频资源。主机给出规格后串行调用此入口。
+    // 可接管未运行录像预热；本次链路申请与启动均成功才报告成功。
+    int startUvc(const hal::uvc_stream_config& config);
+    // 停流、撤回本次视频资源并恢复屏幕方向；USB服务继续prepared。
+    int stopUvc();
+    int requestUvcKeyframe();
+    // 供App命令执行器调用；不创建ISP，不改变视频生命周期。
+    int queryExposure(hal::exposure_status& value) const;
+    int setAutoExposure(bool automatic);
+    int setExposureTime(std::uint32_t us);
+
 
 private:
+    bool uvcOwnsResources() const;
+    int prepareUvcStream(const hal::uvc_stream_config& config);
+    int startUvcStream();
+    int releaseUvcStream();
+    int selectUvcConfiguration(const hal::uvc_stream_config& config,
+                               hal::sensor_mode& mode, hal::venc_config& encoder) const;
+    int restoreUvcPreparation();
+    int restoreUvcPreview();
+    std::int8_t prepareUvcResources(hal::pipeline::resource_request& resources,
+                                    const hal::sensor_mode& target);
+    hal::node_creation_result createUvcEncoder();
+    hal::node_creation_result createUvcSink();
     // 固定业务步骤使用具名函数，便于追查调用关系、设置断点及增加日志。
     std::int8_t preparePreviewResources(hal::pipeline::resource_request& request,
         const hal::sensor_mode& target, const std::shared_ptr<hal::hal_display>& display,
@@ -125,6 +150,24 @@ private:
     hal::node_factory& m_factory;
     // 相机各功能共用；预览仅持有自己的资源、运行申请。
     std::unique_ptr<hal::pipeline> m_pipeline;
+    bool m_uvc_stream_resources_ready = false;
+    bool m_uvc_failed = false;
+    hal::uvc_stream_config m_uvc_config;
+    hal::venc_config m_uvc_encoder;
+    struct uvc_preparation_snapshot {
+        std::optional<hal::sensor_mode> mode;
+        hal::scl_output_config preview;
+        recording_config recording;
+        std::optional<recording_request> request;
+        std::optional<hal::scl_output_config> recording_output;
+        bool had_recording = false;
+        bool recording_released = false;
+        bool source_changed = false;
+    };
+    // 仅失败回退期间保留；成功prepare后丢弃旧录像意图。
+    std::optional<uvc_preparation_snapshot> m_uvc_preparation_snapshot;
+    bool m_uvc_preview_restore_pending = false;
+    std::optional<uvc_preparation_snapshot> m_uvc_preview_baseline;
     bool m_preview_prepared = false;
     bool m_preview_running = false;
     static constexpr std::uint32_t kPreviewPortraitWidth = 170;

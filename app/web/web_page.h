@@ -13,6 +13,7 @@ inline constexpr char kCameraWebPage[] = R"SVWEB(<!doctype html>
 <nav class="tabs" role="tablist" aria-label="调试功能">
 <button id="tab-camera" role="tab" aria-controls="camera-panel" aria-selected="true">相机控制</button>
 <button id="tab-tests" role="tab" aria-controls="tests-panel" aria-selected="false" tabindex="-1">测试中心</button>
+<a href="/gimbal">云台控制</a>
 </nav>
 <div id="camera-panel" role="tabpanel" aria-labelledby="tab-camera">
 <div class="overview" aria-label="相机概况">

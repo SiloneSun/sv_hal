@@ -1,0 +1,15 @@
+{
+  "source": "/home/sunxilong/work/sxcode/see0115/sdk/verify/common/ss_uvc",
+  "date": "2026-12-17",
+  "sha256_before_local_changes": {
+    "ss_uvc.c": "2789d68fcad8b2188f78dfc66ec938122ff912a4a2bc2e40fc7c115a104b9d9e",
+    "ss_uvc.h": "1d5149507efe57f8738e8f841dcc793b885a1747762471fb5265523ffe68b232",
+    "ss_uvc_datatype.h": "8fedc24022a32fa35b8343bd2e33a815dae0a3a279e6f703c77e141061949cbe",
+    "ss_uvc_xu.h": "0249c428fafddc0df1665d015193cee485e68ef87da1123a957c09cbd6a117fa",
+    "ss_uvc_xu_datatype.h": "24020177b290a696a665b851dc6ed4d96080477512bc9b9c755a9b4221b32efd",
+    "uvc.h": "4cb53fce93ae7ed80034a3e31289e201657ed7c0be8631aea0504d83d3b6abec",
+    "video.h": "74b4d95adff2ad62a7ca3048f0d3ab1266bead35d8e7b8fa57c84dcd34d5e989"
+  },
+  "list_header_source": "/home/sunxilong/work/sxcode/see0115/sdk/verify/common/list/list.h",
+  "list_header_sha256_before_local_changes": "09ace5b44ca23051fdd36d596ed8e3fcdf0dd050be64888c52ab9ce7c93f05a4"
+}

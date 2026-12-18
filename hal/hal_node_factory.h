@@ -6,6 +6,8 @@
 #include "hal_base_node.h"
 #include "hal_pipeline_backend.h"
 #include "hal_orientation_test.h"
+#include "hal_gimbal.h"
+#include "hal_uvc.h"
 
 namespace hal {
 
@@ -16,6 +18,9 @@ constexpr node_id kDefaultNodeId = 0;
 class node_factory {
 public:
     virtual ~node_factory();
+    // 独立设备工厂入口；无实现的平台返回空，不强行纳入视频节点。
+    virtual std::unique_ptr<uvc_device> create_uvc(node_id = kDefaultNodeId) { return nullptr; }
+    virtual std::unique_ptr<gimbal_hal> create_gimbal() { return nullptr; }
     // 只查询实现是否支持该身份，不分配、不预留资源。
     virtual std::int32_t query_node_support(HW_TYPE type, node_id id) const = 0;
     // 创建入口统一再次校验支持情况；成功返回未初始化的新实例。

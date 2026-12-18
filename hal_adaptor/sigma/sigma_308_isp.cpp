@@ -38,9 +38,9 @@ std::int8_t sigma_308_isp::init()
         SV_LOG_ERROR("adaptor.isp", "308G ISP: IQ file unavailable: %s", iq_file);
         return hal::CONTROL_INVALID_STATE;
     }
-    // 在 ISP 统一校正方向，让所有下游节点使用同一方向的图像。
+    // 公共ISP不做屏幕安装补偿；仅预览SCL输出口配置mirror+flip。
     auto isp = bsp_308g::preview_isp::create("hal308_isp", 0, {0}, iq_file,
-                                          sv::sv_isp::rotate_180);
+                                          sv::sv_isp::rotate_none);
     if (!isp) {
         SV_LOG_ERROR("adaptor.isp", "308G ISP: creation failed");
         return hal::CONTROL_INVALID_STATE;
@@ -232,7 +232,7 @@ bool sigma_308_isp::prepare_output(std::uint32_t index)
     }
     const auto output = m_bsp->get_outport(index);
     if (!output) { return false; }
-    // 当前仅实现 180 度、无裁切的输出。这里只计算本次使用的端口，
+    // 当前ISP不旋转、不裁切。这里只计算本次使用的端口，
     // 后续独立裁切/缩放须在此按该口配置计算，不能统一复制所有输出。
     sv::sv_mediainfo result{};
     result.v.rc.w = media->v.rc.w;
@@ -305,4 +305,37 @@ std::int8_t sigma_308_isp::disconnect_next(hal::node& next, std::uint32_t out, s
     return hal::CONTROL_OK;
 }
 
+}
+
+namespace hal_adaptor {
+int sigma_308_isp::query_exposure(hal::exposure_status& value) const
+{
+    if (!m_bsp || !m_running) { return hal::CONTROL_INVALID_STATE; }
+    if (!m_bsp->is_bin_loaded() || m_input_calibration_pending) { return hal::CONTROL_WOULD_BLOCK; }
+    const auto input = m_bsp->get_inport(0);
+    if (!input || input->get_fps() <= 0) { return hal::CONTROL_INVALID_STATE; }
+    hal::exposure_status result;
+    if (m_bsp->query_exposure(result.automatic, result.time_us) != 0) { return hal::CONTROL_IO_ERROR; }
+    // 本项目30fps链路的可设置范围；对齐UVC的100us步进，禁止超过一帧。
+    result.minimum_us = 100;
+    result.maximum_us = (1000000u / input->get_fps() / 100u) * 100u;
+    value = result;
+    return hal::CONTROL_OK;
+}
+int sigma_308_isp::set_auto_exposure(bool automatic)
+{
+    hal::exposure_status current;
+    const int status = query_exposure(current);
+    if (status != 0) { return status; }
+    return m_bsp->set_auto_exposure(automatic) == 0 ? hal::CONTROL_OK : hal::CONTROL_IO_ERROR;
+}
+int sigma_308_isp::set_exposure_time(std::uint32_t us)
+{
+    hal::exposure_status current;
+    const int status = query_exposure(current);
+    if (status != 0) { return status; }
+    if (current.automatic) { return hal::CONTROL_INVALID_STATE; }
+    if (us < current.minimum_us || us > current.maximum_us || us % 100) { return hal::CONTROL_INVALID_ARGUMENT; }
+    return m_bsp->set_exposure_time(us) == 0 ? hal::CONTROL_OK : hal::CONTROL_IO_ERROR;
+}
 }

@@ -64,7 +64,7 @@ public:
     std::optional<camera_result> query(std::uint64_t id) const override {
         check(result && id == result->id); return result;
     }
-    camera_control_snapshot snapshot() const override { return value; }
+    camera_control_snapshot query_status() const override { return value; }
     void complete() {
         if (!value.pending_requests) { return; }
         value.pending_requests = 0;

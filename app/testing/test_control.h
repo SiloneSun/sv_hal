@@ -49,7 +49,7 @@ struct test_submission {
     test_submission_status status{test_submission_status::unavailable};
     std::uint64_t id{0};
 };
-// Web/其他协议只依赖此接口；不拥有执行器，不接触camera或硬件。
+// App内部测试调度边界；Web/其他协议通过application_control提交测试命令。
 class test_control {
 public:
     virtual ~test_control() = default;

@@ -10,11 +10,14 @@ namespace bsp_308g { class preview_isp; }
 
 namespace hal_adaptor {
 // 端口数量对应当前 BSP sv_isp 的 1 入 3 出；不是 HAL 对 ISP 的限制。
-// 使用 ISP device 0、Sensor 0，统一旋转 180 度，输入由 Sensor adaptor 在其 start 时实际连接。
+// 使用 ISP device 0、Sensor 0，不旋转，输入由 Sensor adaptor 在其 start 时实际连接。
 class sigma_308_isp final : public hal::hal_isp, public sigma_308_endpoint {
 public:
     sigma_308_isp() : hal_isp(1, kOutputCount) {}
     ~sigma_308_isp() override;
+    int query_exposure(hal::exposure_status& value) const override;
+    int set_auto_exposure(bool automatic) override;
+    int set_exposure_time(std::uint32_t us) override;
     std::int8_t init() override;
     std::int8_t deinit() override;
     std::int8_t start() override;

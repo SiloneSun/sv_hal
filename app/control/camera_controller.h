@@ -20,7 +20,7 @@ public:
     camera_controller& operator=(const camera_controller&) = delete;
     submission submit(const camera_command& command) override;
     std::optional<camera_result> query(std::uint64_t id) const override;
-    camera_control_snapshot snapshot() const override;
+    camera_control_snapshot query_status() const override;
     std::optional<std::uint64_t> acquire_session() override;
     submission submit_session(std::uint64_t token, const camera_command& command) override;
     bool release_session(std::uint64_t token) override;
@@ -37,7 +37,7 @@ private:
         camera_command command{camera_operation::stop_preview, {}};
     };
     submission enqueue(const camera_command& command); // 调用者已持m_mutex。
-    int execute(const camera_command& command, std::optional<recording_capabilities>& capabilities);
+    int execute(const camera_command& command, std::optional<recording_capabilities>& capabilities, std::optional<hal::exposure_status>& exposure);
     void publish_state();
     int release_test_orientation();
     int apply_test_rotation(hal::display_rotation rotation);

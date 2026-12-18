@@ -2,6 +2,7 @@
 #define SX_APP_CAMERA_CONTROL_H
 
 #include "app/camera/camera_status.h"
+#include "hal/hal_isp.h"
 #include <cstddef>
 #include <array>
 #include <cstdint>
@@ -16,7 +17,8 @@ enum class camera_operation {
     prepare_preview, start_preview, stop_preview, release_preview,
     prepare_recording, start_recording, stop_recording, release_recording,
     retry_reconfiguration, query_recording_capabilities,
-    test_portrait, test_landscape, test_orientation_release // 仅持有独占会话的测试入口可提交。
+    test_portrait, test_landscape, test_orientation_release, // 仅持有独占会话的测试入口可提交。
+    start_uvc, stop_uvc, request_uvc_keyframe, query_exposure, set_auto_exposure, set_exposure_time
 };
 constexpr std::array<camera_operation, 10> kCameraOperations{{
     camera_operation::prepare_preview, camera_operation::start_preview,
@@ -41,6 +43,9 @@ struct camera_command {
     camera_operation operation{camera_operation::stop_preview};
     recording_request recording; // 仅prepare_recording使用，按值复制用户意图。
     recording_capability_query capability_query; // 仅query_recording_capabilities使用。
+    hal::uvc_stream_config uvc; // 仅start_uvc使用；由主机协商后按值提交。
+    bool auto_exposure{true}; // 仅set_auto_exposure使用。
+    std::uint32_t exposure_us{0}; // 仅set_exposure_time使用，微秒。
 };
 enum class submission_status { accepted, queue_full, closed, invalid_command, id_exhausted, exclusively_owned };
 struct submission {
@@ -54,6 +59,7 @@ struct camera_result {
     request_state state{request_state::queued};
     std::optional<int> camera_status; // 仅completed有值；0表示业务执行成功。
     std::optional<recording_capabilities> capabilities; // 仅能力查询成功时发布。
+    std::optional<hal::exposure_status> exposure;
 };
 struct camera_control_snapshot {
     bool accepting{true};
@@ -68,7 +74,8 @@ struct camera_control_snapshot {
     camera_status camera; // 执行期间保留上次完成后快照，active/polling明确标记忙。
 };
 
-// 协议模块仅持有该接口；查询和提交允许多线程访问，不持有HTTP/JSON或平台类型。
+// App内部相机控制边界；协议模块通过application_control提交业务命令。
+// 查询和提交允许多线程访问，不持有HTTP/JSON或平台类型。
 // 请求等待超时/客户端断开不取消命令。不提供自动重试；重复提交可能重复执行。
 // query无结果表示编号无效或终态已过期，不能理解为未执行或直接自动重发。
 // 结果窗口固定64条；只回收终态，排队/执行中的结果始终保留。
@@ -77,10 +84,10 @@ public:
     virtual ~camera_control() = default;
     virtual submission submit(const camera_command& command) = 0;
     virtual std::optional<camera_result> query(std::uint64_t id) const = 0;
-    virtual camera_control_snapshot snapshot() const = 0;
+    virtual camera_control_snapshot query_status() const = 0;
 };
 // 协议无关的独占控制会话；令牌只交给持有者，不向网页发布。
-// 获取时要求队列空闲且没有录制/异常清理；query/snapshot仍可访问。
+// 获取时要求队列空闲且没有录制/异常清理；query/query_status仍可访问。
 class camera_control_session : public camera_control {
 public:
     virtual std::optional<std::uint64_t> acquire_session() = 0;

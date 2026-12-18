@@ -53,6 +53,13 @@ std::int32_t sigma_308_linux_fb::get_rotation(hal::display_rotation& rotation) c
     return hal::CONTROL_OK;
 }
 
+std::int32_t sigma_308_linux_fb::set_presentation_rotation(hal::display_rotation rotation)
+{
+    if (!m_bsp) { return hal::CONTROL_INVALID_STATE; }
+    return m_bsp->set_presentation_rotation(static_cast<unsigned>(rotation))
+        ? hal::CONTROL_OK : hal::CONTROL_INVALID_ARGUMENT;
+}
+
 sigma_308_linux_fb::~sigma_308_linux_fb()
 {
     stop();

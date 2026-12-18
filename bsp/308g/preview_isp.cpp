@@ -60,3 +60,38 @@ bool preview_isp::stop()
 }
 
 }
+
+namespace bsp_308g {
+int preview_isp::query_exposure(bool& automatic, std::uint32_t& us)
+{
+    MI_ISP_AE_ModeType_e mode{};
+    MI_ISP_AE_ExpoInfoType_t value{};
+    if (MI_ISP_AE_GetExpoMode(get_isp_devid(), get_isp_chnid(), &mode) != MI_SUCCESS ||
+        MI_ISP_AE_QueryExposureInfo(get_isp_devid(), get_isp_chnid(), &value) != MI_SUCCESS) { return -1; }
+    if (mode != E_SS_AE_MODE_A && mode != E_SS_AE_MODE_M) { return -1; }
+    automatic = mode == E_SS_AE_MODE_A;
+    us = value.stExpoValueLong.u32US;
+    return 0;
+}
+int preview_isp::set_auto_exposure(bool automatic)
+{
+    // 切手动前沿用当前真实曝光及增益，避免写入IQ缓存中的旧值。
+    if (!automatic) {
+        MI_ISP_AE_ExpoInfoType_t value{};
+        if (MI_ISP_AE_QueryExposureInfo(get_isp_devid(), get_isp_chnid(), &value) != MI_SUCCESS ||
+            MI_ISP_AE_SetManualExpo(get_isp_devid(), get_isp_chnid(), &value.stExpoValueLong) != MI_SUCCESS) { return -1; }
+    }
+    MI_ISP_AE_ModeType_e mode = automatic ? E_SS_AE_MODE_A : E_SS_AE_MODE_M;
+    return MI_ISP_AE_SetExpoMode(get_isp_devid(), get_isp_chnid(), &mode) == MI_SUCCESS ? 0 : -1;
+}
+int preview_isp::set_exposure_time(std::uint32_t us)
+{
+    MI_ISP_AE_ModeType_e mode{};
+    MI_ISP_AE_ExpoValueType_t value{};
+    if (MI_ISP_AE_GetExpoMode(get_isp_devid(), get_isp_chnid(), &mode) != MI_SUCCESS ||
+        mode != E_SS_AE_MODE_M ||
+        MI_ISP_AE_GetManualExpo(get_isp_devid(), get_isp_chnid(), &value) != MI_SUCCESS) { return -1; }
+    value.u32US = us; // 保留光圈、Sensor/ISP增益。
+    return MI_ISP_AE_SetManualExpo(get_isp_devid(), get_isp_chnid(), &value) == MI_SUCCESS ? 0 : -1;
+}
+}

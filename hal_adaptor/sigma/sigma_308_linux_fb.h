@@ -18,6 +18,7 @@ public:
     std::int8_t deinit() override;
     std::int8_t start() override;
     std::int8_t stop() override;
+    std::int32_t set_presentation_rotation(hal::display_rotation rotation) override;
     std::int32_t get_rotation(hal::display_rotation& rotation) const override;
     std::int32_t get_panel_size(hal::display_size& size) const override;
     std::int32_t get_recommended_input_size(hal::display_size& size) const override;

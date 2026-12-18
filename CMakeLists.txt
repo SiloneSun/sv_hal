@@ -24,12 +24,18 @@ endif()
 message(STATUS "HAL platform: ${HAL_PLATFORM}")
 
 option(SV_HAL_ENABLE_WEB "Enable optional browser camera control" OFF)
+option(SV_HAL_ENABLE_HID "Enable optional SNH/1 USB HID control" OFF)
+option(SV_HAL_ENABLE_UVC "Enable optional UVC video service" OFF)
 
 set(HAL_SOURCE_FILES)
 set(HAL_HEADER_FILES)
 set(HAL_INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}")
 
 set(HAL_MODULE_DIRS app hal "${HAL_PLATFORM_DIR}" utils)
+if(HAL_PLATFORM STREQUAL "sigma_308")
+    list(APPEND HAL_MODULE_DIRS hal_adaptor/zhiyun bsp/308g/gimbal)
+    list(APPEND HAL_SOURCE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/bsp/308g/preview_layout.cpp")
+endif()
 if(HAL_PLATFORM STREQUAL "test")
     list(APPEND HAL_MODULE_DIRS bsp/test)
 endif()
@@ -45,6 +51,11 @@ foreach(module IN LISTS HAL_MODULE_DIRS)
     # Web不参与通用app递归收集，由可选独立目标管理。
     list(FILTER module_sources EXCLUDE REGEX "/app/web/")
     list(FILTER module_headers EXCLUDE REGEX "/app/web/")
+    list(FILTER module_sources EXCLUDE REGEX "/app/uvc/")
+    list(FILTER module_sources EXCLUDE REGEX "/sigma/uvc/")
+    list(FILTER module_headers EXCLUDE REGEX "/app/uvc/")
+    list(FILTER module_sources EXCLUDE REGEX "/app/hid/")
+    list(FILTER module_headers EXCLUDE REGEX "/app/hid/")
     list(APPEND HAL_SOURCE_FILES ${module_sources})
     list(APPEND HAL_HEADER_FILES ${module_headers})
     list(APPEND HAL_INCLUDE_DIRS "${module_dir}")
@@ -87,6 +98,31 @@ if(SV_HAL_ENABLE_WEB)
     target_link_libraries(sv_hal_web PRIVATE Threads::Threads sv_hal_logging sv_hal_testing)
     target_compile_definitions(hal_demo PRIVATE SV_HAL_ENABLE_WEB=1)
     target_link_libraries(hal_demo PRIVATE sv_hal_web)
+endif()
+
+# HID独立于HTTP/Web；关闭开关时不收集其源码或JSON依赖。
+if(SV_HAL_ENABLE_HID)
+    add_library(sv_hal_hid STATIC
+        app/hid/hid_protocol.cpp app/hid/hid_json.cpp
+        app/hid/hid_app_endpoint.cpp app/hid/hid_service.cpp
+        app/hid/posix_hid_channel.cpp third_party/cjson/cJSON.c)
+    target_include_directories(sv_hal_hid PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(sv_hal_hid PRIVATE CJSON_NESTING_LIMIT=16)
+    target_link_libraries(sv_hal_hid PRIVATE Threads::Threads sv_hal_logging m)
+    target_compile_definitions(hal_demo PRIVATE SV_HAL_ENABLE_HID=1)
+    target_link_libraries(hal_demo PRIVATE sv_hal_hid)
+endif()
+
+if(SV_HAL_ENABLE_UVC)
+    if(NOT HAL_PLATFORM STREQUAL "sigma_308")
+        message(FATAL_ERROR "UVC backend requires sigma_308")
+    endif()
+    target_sources(hal_demo PRIVATE app/uvc/uvc_service.cpp app/uvc/uvc_controls.cpp
+        hal_adaptor/sigma/uvc/sigma_308_uvc.cpp
+        bsp/308g/uvc/runtime.cpp bsp/308g/uvc/stream_sink.cpp bsp/308g/uvc/frame_queue.cpp
+        bsp/308g/uvc/sdk/ss_uvc.c)
+    target_compile_definitions(hal_demo PRIVATE SV_HAL_ENABLE_UVC=1 _DEFAULT_SOURCE)
+    target_link_libraries(hal_demo PRIVATE m)
 endif()
 
 include(CTest)
@@ -149,6 +185,64 @@ if(BUILD_TESTING AND HAL_PLATFORM STREQUAL "test")
 endif()
 
 if(BUILD_TESTING)
+    add_executable(preview_layout_test tests/preview_layout_test.cpp bsp/308g/preview_layout.cpp)
+    target_include_directories(preview_layout_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME preview_layout COMMAND preview_layout_test)
+    add_executable(uvc_service_test tests/uvc_service_test.cpp app/uvc/uvc_service.cpp app/uvc/uvc_controls.cpp)
+    target_include_directories(uvc_service_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(uvc_service_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME uvc_service COMMAND uvc_service_test)
+    add_executable(uvc_controls_test tests/uvc_controls_test.cpp
+        app/uvc/uvc_service.cpp app/uvc/uvc_controls.cpp)
+    target_include_directories(uvc_controls_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(uvc_controls_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME uvc_controls COMMAND uvc_controls_test)
+
+    set_tests_properties(uvc_service PROPERTIES TIMEOUT 10)
+    add_executable(uvc_frame_queue_test tests/uvc_frame_queue_test.cpp bsp/308g/uvc/frame_queue.cpp)
+    target_include_directories(uvc_frame_queue_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(uvc_frame_queue_test PRIVATE Threads::Threads)
+    add_test(NAME uvc_frame_queue COMMAND uvc_frame_queue_test)
+    add_executable(hid_protocol_test tests/hid_protocol_test.cpp app/hid/hid_protocol.cpp)
+    target_include_directories(hid_protocol_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME hid_protocol COMMAND hid_protocol_test)
+    if(SV_HAL_ENABLE_HID)
+        add_executable(hid_app_endpoint_test tests/hid_app_endpoint_test.cpp)
+        target_include_directories(hid_app_endpoint_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(hid_app_endpoint_test PRIVATE sv_hal_hid)
+        add_test(NAME hid_app_endpoint COMMAND hid_app_endpoint_test)
+        add_executable(hid_service_test tests/hid_service_test.cpp)
+        target_include_directories(hid_service_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(hid_service_test PRIVATE sv_hal_hid Threads::Threads)
+        add_test(NAME hid_service COMMAND hid_service_test)
+        set_tests_properties(hid_service PROPERTIES TIMEOUT 10)
+    endif()
+    add_executable(gimbal_protocol_test tests/gimbal_protocol_test.cpp bsp/308g/gimbal/zhiyun_protocol.cpp)
+    target_include_directories(gimbal_protocol_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME gimbal_protocol COMMAND gimbal_protocol_test)
+    add_executable(gimbal_serial_test tests/gimbal_serial_test.cpp
+        bsp/308g/gimbal/zhiyun_serial.cpp bsp/308g/gimbal/zhiyun_protocol.cpp)
+    target_include_directories(gimbal_serial_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(gimbal_serial_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME gimbal_serial COMMAND gimbal_serial_test)
+    set_tests_properties(gimbal_serial PROPERTIES TIMEOUT 10)
+    add_executable(zhiyun_gimbal_test tests/zhiyun_gimbal_test.cpp
+        hal_adaptor/zhiyun/zhiyun_gimbal.cpp bsp/308g/gimbal/zhiyun_serial.cpp bsp/308g/gimbal/zhiyun_protocol.cpp)
+    target_include_directories(zhiyun_gimbal_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(zhiyun_gimbal_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME zhiyun_gimbal COMMAND zhiyun_gimbal_test)
+    set_tests_properties(zhiyun_gimbal PROPERTIES TIMEOUT 10)
+    add_executable(application_controller_test tests/application_controller_test.cpp
+        app/control/application_controller.cpp app/gimbal/gimbal_controller.cpp)
+    target_include_directories(application_controller_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(application_controller_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME application_controller COMMAND application_controller_test)
+    set_tests_properties(application_controller PROPERTIES TIMEOUT 10)
+    add_executable(gimbal_controller_test tests/gimbal_controller_test.cpp app/gimbal/gimbal_controller.cpp)
+    target_include_directories(gimbal_controller_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(gimbal_controller_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME gimbal_controller COMMAND gimbal_controller_test)
+    set_tests_properties(gimbal_controller PROPERTIES TIMEOUT 10)
     # 不依赖SDK，用protected虚接口与真实文件验证单节点访问桥不触碰旁路。
     add_executable(single_element_control_test
         tests/single_element_control_test.cpp
@@ -183,6 +277,7 @@ if(BUILD_TESTING)
         tests/camera_controller_test.cpp
         app/control/camera_controller.cpp
         app/camera/camera.cpp
+        app/camera/camera_uvc.cpp
         app/camera/recording_selection.cpp
         hal/hal_node_factory.cpp
         hal/hal_base_node.cpp
@@ -255,6 +350,7 @@ if(BUILD_TESTING)
         tests/camera_lifecycle_test.cpp
         app/control/camera_controller.cpp
         app/camera/camera.cpp
+        app/camera/camera_uvc.cpp
         app/camera/recording_selection.cpp
         hal/hal_node_factory.cpp
         hal/hal_base_node.cpp

@@ -87,6 +87,12 @@ private:
 
 class camera_fb final : public hal::hal_linux_fb {
 public:
+    hal::display_rotation presentation = hal::display_rotation::ROTATION_0;
+    int presentation_status = hal::CONTROL_OK;
+    std::int32_t set_presentation_rotation(hal::display_rotation value) override {
+        if (presentation_status == hal::CONTROL_OK) { presentation = value; }
+        return presentation_status;
+    }
     mutable unsigned rotation_queries = 0;
     bool change_rotation_on_confirmation = false;
     std::int32_t rotation_status = hal::CONTROL_UNSUPPORTED;
@@ -191,10 +197,12 @@ private:
 class camera_encoder final : public hal::hal_venc {
 public:
     bool fail_next_config = false;
+    bool support_mjpeg = false;
     std::int32_t get_supported_profiles(std::vector<hal::venc_profile>& profiles) const override {
         profiles = {{hal::video_codec::H264, 3840, 2160, 30, 1, 83886080},
                     {hal::video_codec::H264, 1920, 1080, 30, 1, 31457280},
                     {hal::video_codec::H264, 1080, 1920, 30, 1, 31457280}};
+        if (support_mjpeg) { profiles.push_back({hal::video_codec::MJPEG, 1920, 1080, 30, 1, 180000000}); }
         return hal::CONTROL_OK;
     }
     camera_encoder(bool fail, std::vector<std::string>& events)
@@ -254,8 +262,47 @@ private:
     bool& m_fail_deinit;
 };
 
+class camera_uvc_sink final : public hal::hal_uvc_sink {
+public:
+    camera_uvc_sink(unsigned& failures, bool& start_failure, bool& stop_failure,
+                    bool& release_failure, std::vector<std::string>& events)
+        : m_failures(failures), m_start_failure(start_failure), m_stop_failure(stop_failure),
+          m_release_failure(release_failure), m_events(events) {}
+    std::int32_t set_config(const hal::uvc_stream_config& config) override {
+        m_events.push_back("configure uvc");
+        return config.codec == hal::video_codec::H264 || config.codec == hal::video_codec::MJPEG
+            ? hal::CONTROL_OK : hal::CONTROL_UNSUPPORTED;
+    }
+    std::int8_t init() override {
+        m_events.push_back("init uvc");
+        if (m_failures) { --m_failures; return hal::CONTROL_IO_ERROR; }
+        return hal::CONTROL_OK;
+    }
+    std::int8_t start() override {
+        m_events.push_back("start uvc");
+        return m_start_failure ? hal::CONTROL_IO_ERROR : hal::CONTROL_OK;
+    }
+    std::int8_t stop() override {
+        m_events.push_back("stop uvc");
+        return m_stop_failure ? hal::CONTROL_IO_ERROR : hal::CONTROL_OK;
+    }
+    std::int8_t deinit() override {
+        m_events.push_back("deinit uvc");
+        return m_release_failure ? hal::CONTROL_IO_ERROR : hal::CONTROL_OK;
+    }
+private:
+    unsigned& m_failures;
+    bool& m_start_failure;
+    bool& m_stop_failure;
+    bool& m_release_failure;
+    std::vector<std::string>& m_events;
+};
+
 class camera_factory final : public hal::node_factory {
 public:
+    bool support_uvc = false;
+    unsigned fail_uvc_init = 0;
+    bool fail_uvc_start = false, fail_uvc_stop = false, fail_uvc_release = false;
     std::shared_ptr<camera_encoder> last_encoder;
     std::shared_ptr<camera_sensor> last_sensor;
     std::shared_ptr<camera_fb> last_fb;
@@ -281,6 +328,9 @@ public:
     bool fail_stop_fb = false;
     std::vector<std::string> events;
     std::int32_t query_node_support(hal::HW_TYPE type, hal::node_id id) const override {
+        if (type == hal::HW_TYPE_UVC_SINK) {
+            return support_uvc && id == hal::kDefaultNodeId ? hal::CONTROL_OK : hal::CONTROL_UNSUPPORTED;
+        }
         if (type == hal::HW_TYPE_SCL && id == kRecordingSclId) { return hal::CONTROL_OK; }
         if (id != hal::kDefaultNodeId) { return hal::CONTROL_UNSUPPORTED; }
         switch (type) {
@@ -310,7 +360,12 @@ protected:
         }
         if (type == hal::HW_TYPE_VENC) {
             last_encoder = std::make_shared<camera_encoder>(fail_venc, events);
+            last_encoder->support_mjpeg = support_uvc;
             return {hal::CONTROL_OK, last_encoder};
+        }
+        if (type == hal::HW_TYPE_UVC_SINK) {
+            return {hal::CONTROL_OK, std::make_shared<camera_uvc_sink>(fail_uvc_init,
+                fail_uvc_start, fail_uvc_stop, fail_uvc_release, events)};
         }
         if (type == hal::HW_TYPE_BITSTREAM_SINK) {
             return {hal::CONTROL_OK, std::make_shared<camera_file>(fail_file, fail_start_file, fail_stop_file,
@@ -336,6 +391,197 @@ protected:
 
 int main()
 {
+    const hal::uvc_stream_config h264{hal::video_codec::H264, 1920, 1080, 30, 1};
+    {
+        camera_factory factory;
+        sx_app::camera camera(factory);
+        check(camera.prepareRecording(sx_app::recording_request{}) == 0, "prepare recording without UVC support");
+        factory.events.clear();
+        check(camera.startUvc(h264) == hal::CONTROL_UNSUPPORTED, "unsupported sink rejected before takeover");
+        check(camera.getStatus().recording_prepared &&
+            std::find(factory.events.begin(), factory.events.end(), "deinit file") == factory.events.end(),
+            "unsupported UVC must not dispose recording");
+    }
+    for (const auto codec : {hal::video_codec::H264, hal::video_codec::MJPEG}) {
+        camera_factory factory;
+        factory.support_uvc = true;
+        sx_app::camera camera(factory);
+        auto config = h264; config.codec = codec;
+        check(camera.preparePreview() == 0 && camera.startPreview() == 0 &&
+            camera.prepareRecording(sx_app::recording_request{}) == 0, "prepare preview and recording preheat");
+        check(camera.startUvc(config) == 0, "take over recording preheat for both codecs");
+        auto state = camera.getStatus();
+        check(state.preview_running && state.uvc_stream_resources_ready && state.uvc_running && !state.recording_prepared &&
+            !state.recording_resources_present, "UVC stream start keeps preview but disposes preheat");
+        check(camera.startUvc(config) == 0, "same running UVC specification is idempotent");
+        auto conflict = config; conflict.width = 1280;
+        check(camera.startUvc(conflict) == hal::CONTROL_RESOURCE_BUSY, "running specification cannot change");
+        check(camera.prepareRecording(sx_app::recording_request{}) == hal::CONTROL_RESOURCE_BUSY,
+            "running UVC prevents recording");
+        check(camera.stopUvc() == 0, "UVC stop releases stream but not platform service");
+        check(!camera.getStatus().uvc_stream_resources_ready && !camera.getStatus().uvc_running &&
+            !camera.getStatus().uvc_resources_present,
+            "stop releases video configuration independently from platform preparation");
+        check(camera.startUvc(config) == 0 && camera.stopUvc() == 0, "restart then release UVC");
+        state = camera.getStatus();
+        check(state.preview_running && !state.uvc_resources_present && !state.recording_prepared,
+            "normal release keeps preview and does not restore old preheat");
+        check(camera.prepareRecording(sx_app::recording_request{}) == 0, "explicitly prepare recording again");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        sx_app::camera camera(factory);
+        check(camera.prepareRecording(sx_app::recording_request{}) == 0 && camera.startRecording() == 0,
+            "prepare active recording");
+        factory.events.clear();
+        const auto path = camera.getStatus().recording_path;
+        check(camera.startUvc(h264) == hal::CONTROL_RESOURCE_BUSY && factory.events.empty() &&
+            camera.getStatus().recording_running && camera.getStatus().recording_path == path,
+            "active recording rejected without hardware changes");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true; factory.support_display_size = true;
+        sx_app::camera camera(factory);
+        check(camera.preparePreview() == 0 && camera.startPreview() == 0 &&
+            camera.prepareRecording(sx_app::recording_request{}) == 0, "portrait preheat for takeover rollback");
+        const auto before = camera.getStatus();
+        factory.fail_uvc_init = 1;
+        check(camera.startUvc(h264) == hal::CONTROL_IO_ERROR, "inject UVC init failure after source change");
+        const auto after = camera.getStatus();
+        check(after.preview_running && after.recording_prepared && !after.uvc_resources_present &&
+            !after.uvc_restore_pending && before.sensor && after.sensor &&
+            before.sensor->width == after.sensor->width && before.sensor->height == after.sensor->height &&
+            before.recording && after.recording &&
+            before.recording->encoder.width == after.recording->encoder.width &&
+            before.recording->encoder.height == after.recording->encoder.height,
+            "failed takeover restores exact old portrait source and preheat");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        sx_app::camera camera(factory);
+        check(camera.prepareRecording(sx_app::recording_request{}) == 0,
+            "recording preheat before UVC actual start failure");
+        factory.fail_uvc_start = true;
+        check(camera.startUvc(h264) == hal::CONTROL_IO_ERROR && camera.getStatus().recording_prepared &&
+            !camera.getStatus().uvc_resources_present && !camera.getStatus().uvc_restore_pending,
+            "actual stream start failure restores old recording preheat");
+        factory.fail_uvc_start = false;
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        sx_app::camera camera(factory);
+        check(camera.startUvc(h264) == 0, "UVC works without preview preparation");
+        factory.fail_uvc_stop = true;
+        check(camera.stopUvc() != 0 && camera.getStatus().uvc_resources_present &&
+            camera.prepareRecording(sx_app::recording_request{}) == hal::CONTROL_RESOURCE_BUSY,
+            "failed stop retains UVC resource barrier");
+        factory.fail_uvc_stop = false; factory.fail_uvc_release = true;
+        check(camera.stopUvc() != 0 && camera.getStatus().uvc_resources_present,
+            "failed deinit also retains barrier");
+        factory.fail_uvc_release = false;
+        check(camera.stopUvc() == 0 && !camera.getStatus().uvc_resources_present &&
+            camera.prepareRecording(sx_app::recording_request{}) == 0, "retry UVC cleanup then prepare recording");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        sx_app::camera camera(factory);
+        check(camera.prepareRecording(sx_app::recording_request{}) == 0, "preheat before rollback cleanup failure");
+        factory.fail_uvc_init = 1; factory.fail_uvc_release = true;
+        check(camera.startUvc(h264) != 0 && camera.getStatus().uvc_restore_pending &&
+            camera.prepareRecording(sx_app::recording_request{}) == hal::CONTROL_RESOURCE_BUSY,
+            "failed rollback exposes pending state and refuses new recording");
+        factory.fail_uvc_release = false;
+        check(camera.stopUvc() == 0 && camera.getStatus().recording_prepared &&
+            !camera.getStatus().uvc_restore_pending, "release retries failed preparation rollback");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        sx_app::camera camera(factory);
+        sx_app::camera_controller controller(camera);
+        sx_app::camera_command command;
+        command.operation = sx_app::camera_operation::start_uvc; command.uvc = h264;
+        const auto accepted = controller.submit(command);
+        check(accepted.status == sx_app::submission_status::accepted && controller.process_one(), "App UVC queued command");
+        const auto result = controller.query(accepted.id);
+        check(result && result->camera_status == 0 && controller.query_status().camera.uvc_stream_resources_ready,
+            "UVC completion and state published through controller");
+        check(!controller.acquire_session(), "monkey exclusive session cannot take UVC-owned camera");
+    }
+
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        sx_app::camera camera(factory);
+        check(camera.preparePreview() == 0 && camera.startPreview() == 0, "baseline without orientation capability");
+        const auto baseline = camera.getStatus();
+        const hal::uvc_stream_config portrait{hal::video_codec::H264, 1080, 1920, 30, 1};
+        check(camera.startUvc(portrait) == 0 && camera.stopUvc() == 0,
+            "release portrait UVC on a display without orientation queries");
+        const auto restored = camera.getStatus();
+        check(restored.sensor && baseline.sensor && restored.sensor->width == baseline.sensor->width &&
+            restored.sensor->height == baseline.sensor->height && !restored.uvc_restore_pending,
+            "missing orientation capability restores exact saved preview baseline");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true; factory.support_display_size = true;
+        sx_app::camera camera(factory);
+        check(camera.preparePreview() == 0 && camera.startPreview() == 0 && camera.startUvc(h264) == 0,
+            "landscape UVC over portrait preview");
+        factory.last_scl->fail_next_config = true;
+        check(camera.stopUvc() != 0 && camera.getStatus().uvc_restore_pending,
+            "preview recovery failure remains visible after UVC release");
+        check(camera.stopUvc() == 0 && !camera.getStatus().uvc_restore_pending,
+            "explicit recovery clears stale automatic error and retries actual restoration");
+        check(camera.prepareRecording(sx_app::recording_request{}) == 0,
+            "recovery finally permits recording preparation");
+    }
+    // UVC/录像运行时只更新显示；相机/编码/SCL生命周期不受旋转影响。
+    for (const bool uvc : {false, true}) {
+        camera_factory factory;
+        factory.support_uvc = true; factory.support_display_size = true;
+        factory.initial_rotation = hal::display_rotation::ROTATION_90;
+        sx_app::camera camera(factory);
+        check(camera.preparePreview() == 0 && camera.startPreview() == 0, "live presentation fixture");
+        if (uvc) { check(camera.startUvc(h264) == 0, "start live UVC fixture"); }
+        else { check(camera.prepareRecording(sx_app::recording_request{}) == 0 && camera.startRecording() == 0,
+                     "start live recording fixture"); }
+        const auto sensor = factory.last_sensor;
+        const auto changes = sensor->mode_changes;
+        const auto preview = factory.last_scl;
+        const auto encoder = factory.last_encoder;
+        for (const auto rotation : {hal::display_rotation::ROTATION_0, hal::display_rotation::ROTATION_90}) {
+            factory.last_fb->rotation = rotation;
+            factory.last_fb->recommended_size = rotation == hal::display_rotation::ROTATION_0
+                ? hal::display_size{170,320} : hal::display_size{320,170};
+            factory.events.clear();
+            check(camera.pollDisplayRotation() == 0 && factory.last_fb->presentation == rotation,
+                  "live encoding follows actual screen direction at display only");
+            const auto state = camera.getStatus();
+            check(factory.events.empty() && sensor->mode_changes == changes && factory.last_scl == preview &&
+                  factory.last_encoder == encoder && state.sensor && state.sensor->width == 3840 &&
+                  (uvc ? state.uvc_running : state.recording_running),
+                  "presentation never changes or stops source, preview channel, or encoding resources");
+        }
+        factory.last_fb->presentation_status = hal::CONTROL_IO_ERROR;
+        check(camera.pollDisplayRotation() == hal::CONTROL_IO_ERROR && factory.events.empty(),
+              "presentation failure preserves running encoder");
+        factory.last_fb->presentation_status = hal::CONTROL_OK;
+        check(camera.pollDisplayRotation() == 0, "presentation retries after transient error");
+        factory.last_fb->rotation = hal::display_rotation::ROTATION_0;
+        factory.last_fb->recommended_size = {170,320};
+        if (uvc) { check(camera.stopUvc() == 0, "stop UVC resumes adaptive sensor selection"); }
+        else { check(camera.stopRecording() == 0 && camera.pollDisplayRotation() == 0,
+                     "recording stop resumes adaptive sensor selection"); }
+        check(camera.getStatus().sensor && camera.getStatus().sensor->width == 1728,
+              "stopped encoding permits portrait sensor after display-only updates");
+    }
     // 种子1/算法3的关键序列：录像停止后，预览启停及旋转只更新预热，随后可再次录像。
     {
         camera_factory factory;
@@ -408,7 +654,7 @@ int main()
             return *control.query(command.id)->camera_status;
         };
         check(run(sx_app::camera_operation::test_landscape) == 0, "landscape reuses normal rotation path");
-        auto state = control.snapshot();
+        auto state = control.query_status();
         check(state.camera.sensor->width == 3840 && state.camera.preview_output->width == 302 &&
               state.camera.recording->encoder.width == 3840 && state.camera.preview_running && !state.camera.recording_running,
               "simulated rotation updates source preview and recording preheat");
@@ -416,14 +662,14 @@ int main()
         check(run(sx_app::camera_operation::test_orientation_release) == hal::CONTROL_WOULD_BLOCK && orientation.enabled,
               "active recording cannot return physical orientation source");
         check(run(sx_app::camera_operation::test_portrait) == hal::CONTROL_WOULD_BLOCK &&
-              control.snapshot().camera.test_rotation == hal::display_rotation::ROTATION_90 &&
-              control.snapshot().camera.recording_running, "running recording rejects simulation before changing source");
+              control.query_status().camera.test_rotation == hal::display_rotation::ROTATION_90 &&
+              control.query_status().camera.recording_running, "running recording rejects simulation before changing source");
         check(run(sx_app::camera_operation::stop_recording) == 0 && run(sx_app::camera_operation::test_portrait) == 0,
               "stop allows portrait preheat update");
         check(run(sx_app::camera_operation::stop_preview) == 0 && run(sx_app::camera_operation::release_recording) == 0 &&
               run(sx_app::camera_operation::release_preview) == 0 && run(sx_app::camera_operation::test_orientation_release) == 0,
               "cleanup returns physical direction source");
-        check(!orientation.enabled && !control.snapshot().camera.test_rotation && control.release_session(*token),
+        check(!orientation.enabled && !control.query_status().camera.test_rotation && control.release_session(*token),
               "simulation disabled before session returns");
         check(camera.deinit() == 0, "cleanup rotation fixture");
     }
@@ -659,8 +905,9 @@ int main()
         check(camera.queryRecordingCapabilities({}, running_capabilities) == 0 &&
               running_capabilities.sensor.width == 3840 && factory.events.empty(),
               "running capability query keeps locked landscape despite portrait screen");
-        check(camera.pollDisplayRotation() == hal::CONTROL_WOULD_BLOCK && factory.events.empty(),
-              "recording prevents source change");
+        check(camera.pollDisplayRotation() == 0 && factory.events.empty() &&
+              factory.last_fb->presentation == hal::display_rotation::ROTATION_0,
+              "recording rotates display without source change");
         check(camera.stopRecording() == 0, "stop recording before direction coordination");
         factory.events.clear();
         check(camera.queryRecordingCapabilities({}, running_capabilities) == hal::CONTROL_WOULD_BLOCK &&
@@ -851,8 +1098,9 @@ int main()
         factory.last_fb->rotation = hal::display_rotation::ROTATION_0;
         factory.last_fb->recommended_size = {170, 320};
         factory.events.clear();
-        check(camera.pollDisplayRotation() == hal::CONTROL_WOULD_BLOCK && factory.events.empty(),
-              "defer preview-only transaction while recording is prepared");
+        check(camera.pollDisplayRotation() == 0 && factory.events.empty() &&
+              factory.last_fb->presentation == hal::display_rotation::ROTATION_0,
+              "recording permits display-only rotation without pipeline changes");
         check(camera.stopRecording() == 0, "stop recording still retains prepared resources");
         factory.events.clear();
         check(camera.pollDisplayRotation() == hal::CONTROL_INVALID_ARGUMENT && factory.events.empty(),

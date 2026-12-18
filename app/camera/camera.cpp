@@ -47,6 +47,8 @@ camera::~camera()
 camera_status camera::getStatus() const
 {
     camera_status state;
+    state.uvc_restore_pending = bool(m_uvc_preparation_snapshot) || m_uvc_preview_restore_pending;
+    if (m_uvc_stream_resources_ready) { state.uvc = m_uvc_config; }
     state.preview_prepared = m_preview_prepared;
     state.preview_running = m_preview_running;
     state.recording_prepared = m_recording_prepared;
@@ -64,6 +66,14 @@ camera_status camera::getStatus() const
     if (sink && sink->get_created_path(created_path) == hal::CONTROL_OK) {
         state.recording_file_created = !created_path.empty() && created_path == m_recording_path;
     }
+    const auto uvc = m_pipeline->get_feature_status("uvc");
+    state.uvc_stream_resources_ready = m_uvc_stream_resources_ready && uvc.prepared;
+    state.uvc_running = uvc.running;
+    state.uvc_resources_present = uvc.exists;
+    state.uvc_runtime_active = uvc.runtime_active;
+    state.uvc_cleanup_status = uvc.cleanup_status;
+    state.uvc_cleanup_required = uvc.exists && (!state.uvc_stream_resources_ready ||
+        m_uvc_failed || uvc.runtime_failed || uvc.cleanup_status != hal::CONTROL_OK);
     const auto preview = m_pipeline->get_feature_status("preview");
     const auto recording = m_pipeline->get_feature_status("recording");
     state.preview_resources_present = preview.exists;
@@ -112,15 +122,18 @@ int camera::stop()
         const int recovered = retryPreviewReconfiguration();
         if (recovered != hal::CONTROL_OK) { return recovered; }
     }
+    const int uvc = stopUvc();
     const int recording = stopRecording();
     const int preview = stopPreview();
-    return recording != 0 ? recording : preview;
+    return uvc != 0 ? uvc : recording != 0 ? recording : preview;
 }
 int camera::deinit()
 {
     // 所有功能先停流，再逐个撤回资源；不因首个错误跳过另一功能停止。
     const int stopped = stop();
     if (stopped != 0) { return stopped; }
+    const int uvc = releaseUvcStream();
+    if (uvc != 0) { return uvc; }
     const int recording = releaseRecording();
     const int preview = releasePreview();
     if (recording != 0 || preview != 0) { return recording != 0 ? recording : preview; }
@@ -141,6 +154,7 @@ int camera::ensurePipeline()
 
 int camera::preparePreview()
 {
+    if (m_uvc_preparation_snapshot || m_uvc_preview_restore_pending) { return hal::CONTROL_INVALID_STATE; }
     if (m_preview_preparation_snapshot) { return hal::CONTROL_INVALID_STATE; }
     if (m_preview_prepared) { return hal::CONTROL_OK; }
     if (m_recording_preparation_snapshot) { return hal::CONTROL_INVALID_STATE; }
@@ -178,6 +192,17 @@ int camera::selectPreviewPreparation(hal::sensor_mode& target, std::shared_ptr<h
     std::optional<hal::display_rotation>& selected_rotation)
 {
     target = kInitialRecordingSensorMode;
+    if (uvcOwnsResources()) {
+        const auto existing = std::dynamic_pointer_cast<hal::hal_sensor>(
+            m_pipeline->get_node(hal::HW_TYPE_SENSOR, kSensorId));
+        if (!existing) { return hal::CONTROL_INVALID_STATE; }
+        const int queried = existing->get_mode(target);
+        if (queried != hal::CONTROL_OK) { return queried; }
+        const auto created = m_factory.create_hal_adaptor(hal::HW_TYPE_LINUX_FB, kDisplayId);
+        if (created.status != hal::CONTROL_OK) { return created.status; }
+        display = std::dynamic_pointer_cast<hal::hal_display>(created.value);
+        return display ? hal::CONTROL_OK : hal::CONTROL_UNSUPPORTED;
+    }
     auto sensor = std::dynamic_pointer_cast<hal::hal_sensor>(m_pipeline->get_node(hal::HW_TYPE_SENSOR, kSensorId));
     if (!sensor) {
         const auto created = m_factory.create_hal_adaptor(hal::HW_TYPE_SENSOR, kSensorId);
@@ -381,6 +406,12 @@ std::int8_t camera::preparePreviewResources(hal::pipeline::resource_request& req
     if (!std::dynamic_pointer_cast<hal::hal_linux_fb>(m_pipeline->get_node(hal::HW_TYPE_LINUX_FB, kDisplayId))) {
         return hal::CONTROL_UNSUPPORTED;
     }
+    if (rotation) {
+        const auto presented = display->set_presentation_rotation(*rotation);
+        if (presented != hal::CONTROL_OK && presented != hal::CONTROL_UNSUPPORTED) {
+            return static_cast<std::int8_t>(presented);
+        }
+    }
     status = request.connect(hal::HW_TYPE_SCL, kPreviewSclId, kPreviewSclOutputPort, hal::HW_TYPE_LINUX_FB, kDisplayId, 0);
     if (status == hal::CONTROL_OK) { m_preview_output = output; }
     return status;
@@ -388,6 +419,7 @@ std::int8_t camera::preparePreviewResources(hal::pipeline::resource_request& req
 
 int camera::releasePreview()
 {
+    if (m_uvc_preparation_snapshot || m_uvc_preview_restore_pending) { return hal::CONTROL_INVALID_STATE; }
     const int restored = restorePreviewPreparation();
     if (restored != hal::CONTROL_OK) { return restored; }
     // 未恢复的首次录像准备仍依赖此预览，须先 releaseRecording 完成清理/恢复。
@@ -419,6 +451,7 @@ void camera::resetDisplayRotationQuery()
 
 int camera::pollDisplayRotation()
 {
+    if (m_uvc_preparation_snapshot || m_uvc_preview_restore_pending) { return hal::CONTROL_INVALID_STATE; }
     if (m_preview_preparation_snapshot) { return hal::CONTROL_INVALID_STATE; }
     if (m_recording_preparation_snapshot) { return hal::CONTROL_INVALID_STATE; }
     if (m_preview_reconfiguration_error != hal::CONTROL_OK) {
@@ -440,6 +473,9 @@ int camera::pollDisplayRotation()
         // 保留上次方向；暂时读取失败不影响正在运行的预览或录像。
         return status;
     }
+    // 活跃编码只更新显示呈现，不暂停/解绑公共源或修改SCL媒体信息。
+    const int presented = display->set_presentation_rotation(rotation);
+    if (presented != hal::CONTROL_OK && presented != hal::CONTROL_UNSUPPORTED) { return presented; }
     if (m_display_rotation_query_status != hal::CONTROL_OK) {
         SV_LOG_INFO("camera", "Camera: display rotation query recovered");
     }
@@ -452,6 +488,10 @@ int camera::pollDisplayRotation()
     }
     m_display_rotation = rotation;
     m_display_rotation_known = true;
+    if (uvcOwnsResources() || m_recording_running || m_recording_failed) {
+        // 无平台呈现能力时明确反馈，不以更新方向缓存假称画面已适配。
+        return presented;
+    }
     hal::sensor_mode target_mode;
     const int selected = selectPreviewSensorMode(rotation, target_mode);
     if (selected != hal::CONTROL_OK) { return selected; }
@@ -530,7 +570,7 @@ int camera::selectPreviewSensorMode(hal::display_rotation rotation, hal::sensor_
     auto status = sensor->get_mode(current);
     if (status != hal::CONTROL_OK) { return status; }
     // 录像运行时保持实际模式；停止后的预热资源可参加同一重配计划。
-    if (m_recording_running || m_recording_failed) {
+    if (uvcOwnsResources() || m_recording_running || m_recording_failed) {
         selected = current;
         return hal::CONTROL_OK;
     }
@@ -751,6 +791,8 @@ int camera::appendRecordingReconfiguration(const hal::sensor_mode& mode,
 
 int camera::retryPreviewReconfiguration()
 {
+    if (m_uvc_preparation_snapshot || m_uvc_preview_restore_pending) { return releaseUvcStream(); }
+    if (uvcOwnsResources()) { return hal::CONTROL_WOULD_BLOCK; }
     if (m_preview_preparation_snapshot) { return restorePreviewPreparation(); }
     if (!m_pipeline || !m_preview_prepared) { return hal::CONTROL_INVALID_STATE; }
     const int status = m_pipeline->retry_reconfiguration();
@@ -764,6 +806,7 @@ int camera::retryPreviewReconfiguration()
 
 int camera::startPreview()
 {
+    if (m_uvc_preparation_snapshot || m_uvc_preview_restore_pending) { return hal::CONTROL_INVALID_STATE; }
     if (m_preview_preparation_snapshot) { return hal::CONTROL_INVALID_STATE; }
     if (m_recording_preparation_snapshot) { return hal::CONTROL_INVALID_STATE; }
     if (m_pipeline && m_pipeline->reconfiguration_status() != hal::CONTROL_OK) {
@@ -813,6 +856,7 @@ bool validRecordingConfig(const hal::venc_config& config)
 
 int camera::prepareRecording(const recording_config& config)
 {
+    if (uvcOwnsResources()) { return hal::CONTROL_RESOURCE_BUSY; }
     if (m_preview_preparation_snapshot) { return hal::CONTROL_INVALID_STATE; }
     if (!validRecordingConfig(config.encoder)) { return hal::CONTROL_INVALID_ARGUMENT; }
     if (m_recording_failed) { return hal::CONTROL_INVALID_STATE; }
@@ -837,6 +881,7 @@ int camera::prepareRecording(const recording_config& config)
 
 int camera::prepareRecording(const recording_request& request)
 {
+    if (uvcOwnsResources()) { return hal::CONTROL_RESOURCE_BUSY; }
     if (m_preview_preparation_snapshot) { return hal::CONTROL_INVALID_STATE; }
     const int valid = validate_recording_request(request);
     if (valid != hal::CONTROL_OK) { return valid; }
@@ -1353,6 +1398,7 @@ int camera::buildRecordingPath(std::string& path) const
 
 int camera::startRecording()
 {
+    if (uvcOwnsResources()) { return hal::CONTROL_RESOURCE_BUSY; }
     if (m_preview_preparation_snapshot) { return hal::CONTROL_INVALID_STATE; }
     if (m_pipeline && m_pipeline->reconfiguration_status() != hal::CONTROL_OK) {
         return hal::CONTROL_INVALID_STATE;
@@ -1422,4 +1468,25 @@ int camera::releaseRecording()
     return status;
 }
 
+}
+
+namespace sx_app {
+int camera::queryExposure(hal::exposure_status& value) const
+{
+    if (!m_pipeline) { return hal::CONTROL_INVALID_STATE; }
+    const auto isp = std::dynamic_pointer_cast<hal::hal_isp>(m_pipeline->get_node(hal::HW_TYPE_ISP, kIspId));
+    return isp ? isp->query_exposure(value) : hal::CONTROL_INVALID_STATE;
+}
+int camera::setAutoExposure(bool automatic)
+{
+    if (!m_pipeline) { return hal::CONTROL_INVALID_STATE; }
+    const auto isp = std::dynamic_pointer_cast<hal::hal_isp>(m_pipeline->get_node(hal::HW_TYPE_ISP, kIspId));
+    return isp ? isp->set_auto_exposure(automatic) : hal::CONTROL_INVALID_STATE;
+}
+int camera::setExposureTime(std::uint32_t us)
+{
+    if (!m_pipeline) { return hal::CONTROL_INVALID_STATE; }
+    const auto isp = std::dynamic_pointer_cast<hal::hal_isp>(m_pipeline->get_node(hal::HW_TYPE_ISP, kIspId));
+    return isp ? isp->set_exposure_time(us) : hal::CONTROL_INVALID_STATE;
+}
 }
