@@ -1,4 +1,8 @@
-#include "app/camera/camera.h"
+#include "app/camera/camera_service.h"
+#include "app/control/application_control.h"
+#include "app/video/video_coordinator.h"
+#include "app/video/uvc_service.h"
+#include "app/video/uvc_stream_session.h"
 #include "app/control/camera_controller.h"
 #include "app/camera/sensor_mode_selection.h"
 #include "hal/hal_node_factory.h"
@@ -10,6 +14,10 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <thread>
+#include <utility>
+#include <stdexcept>
+#include <functional>
 
 namespace {
 constexpr hal::node_id kPreviewSclId = 0;
@@ -62,9 +70,11 @@ public:
     std::int32_t get_supported_modes(std::vector<hal::sensor_mode>& modes) const override
     { modes = {{1920, 1080, 30, 1}, {3840, 2160, 30, 1}, {1728, 3072, 30, 1}}; return 0; }
     unsigned mode_changes = 0;
+    std::function<void()> before_mode_query;
     std::int32_t set_mode(const hal::sensor_mode& mode) override
     { ++mode_changes; m_mode = mode; return 0; }
-    std::int32_t get_mode(hal::sensor_mode& mode) const override { mode = m_mode; return 0; }
+    std::int32_t get_mode(hal::sensor_mode& mode) const override
+    { if (before_mode_query) { before_mode_query(); } mode = m_mode; return 0; }
     std::int32_t set_exposure(std::uint32_t) override { return hal::CONTROL_UNSUPPORTED; }
     std::int32_t get_exposure(std::uint32_t&) override { return hal::CONTROL_UNSUPPORTED; }
     std::int8_t init() override {
@@ -265,9 +275,9 @@ private:
 class camera_uvc_sink final : public hal::hal_uvc_sink {
 public:
     camera_uvc_sink(unsigned& failures, bool& start_failure, bool& stop_failure,
-                    bool& release_failure, std::vector<std::string>& events)
+                    bool& release_failure, std::vector<std::string>& events, std::function<void()>& on_start)
         : m_failures(failures), m_start_failure(start_failure), m_stop_failure(stop_failure),
-          m_release_failure(release_failure), m_events(events) {}
+          m_release_failure(release_failure), m_events(events), m_on_start(on_start) {}
     std::int32_t set_config(const hal::uvc_stream_config& config) override {
         m_events.push_back("configure uvc");
         return config.codec == hal::video_codec::H264 || config.codec == hal::video_codec::MJPEG
@@ -280,6 +290,7 @@ public:
     }
     std::int8_t start() override {
         m_events.push_back("start uvc");
+        if (m_on_start) { m_on_start(); }
         return m_start_failure ? hal::CONTROL_IO_ERROR : hal::CONTROL_OK;
     }
     std::int8_t stop() override {
@@ -296,6 +307,7 @@ private:
     bool& m_stop_failure;
     bool& m_release_failure;
     std::vector<std::string>& m_events;
+    std::function<void()>& m_on_start;
 };
 
 class camera_factory final : public hal::node_factory {
@@ -303,10 +315,12 @@ public:
     bool support_uvc = false;
     unsigned fail_uvc_init = 0;
     bool fail_uvc_start = false, fail_uvc_stop = false, fail_uvc_release = false;
+    std::function<void()> on_uvc_start;
     std::shared_ptr<camera_encoder> last_encoder;
     std::shared_ptr<camera_sensor> last_sensor;
     std::shared_ptr<camera_fb> last_fb;
     bool fail_next_fb = false;
+    unsigned display_creations = 0;
     bool support_display_size = false;
     hal::display_rotation initial_rotation = hal::display_rotation::ROTATION_0;
     bool fail_deinit_fb = false;
@@ -317,6 +331,7 @@ public:
     bool fail_isp = false;
     std::int32_t creation_status = hal::CONTROL_OK;
     bool fail_venc = false;
+    unsigned encoder_creations = 0, throw_on_encoder_creation = 0;
     bool fail_file = false;
     bool fail_deinit_file = false;
     bool fail_start_file = false;
@@ -359,19 +374,21 @@ protected:
             return {hal::CONTROL_OK, scl};
         }
         if (type == hal::HW_TYPE_VENC) {
+            if (++encoder_creations == throw_on_encoder_creation) { throw std::runtime_error("injected encoder creation"); }
             last_encoder = std::make_shared<camera_encoder>(fail_venc, events);
             last_encoder->support_mjpeg = support_uvc;
             return {hal::CONTROL_OK, last_encoder};
         }
         if (type == hal::HW_TYPE_UVC_SINK) {
             return {hal::CONTROL_OK, std::make_shared<camera_uvc_sink>(fail_uvc_init,
-                fail_uvc_start, fail_uvc_stop, fail_uvc_release, events)};
+                fail_uvc_start, fail_uvc_stop, fail_uvc_release, events, on_uvc_start)};
         }
         if (type == hal::HW_TYPE_BITSTREAM_SINK) {
             return {hal::CONTROL_OK, std::make_shared<camera_file>(fail_file, fail_start_file, fail_stop_file,
                                                   recording_path, events, fail_deinit_file)};
         }
         if (type == hal::HW_TYPE_LINUX_FB) {
+            ++display_creations;
             last_fb = std::make_shared<camera_fb>(fail_fb || fail_next_fb, fail_start_fb, fail_stop_fb, fail_deinit_fb, events);
             fail_next_fb = false;
             last_fb->change_rotation_on_confirmation = change_rotation_on_confirmation;
@@ -389,12 +406,1087 @@ protected:
 };
 }
 
-int main()
+namespace {
+// P1: App拥有pipeline，camera退出后其他feature和待重试清理仍可使用它。
+void test_app_owned_pipeline()
+{
+    {
+        camera_factory factory;
+        hal::pipeline pipeline(factory.create_pipeline_backend());
+        sx_app::camera_service camera_service(factory, pipeline);
+        sx_app::uvc_service camera_uvc(factory, pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, pipeline);
+        check(!pipeline.is_initialized() && camera.preparePreview() == hal::CONTROL_INVALID_STATE,
+              "camera cannot initialize the App-owned pipeline implicitly");
+        check(factory.events.empty(), "uninitialized pipeline must reject before creating nodes");
+        check(pipeline.init() == 0 && camera.preparePreview() == 0 && camera.startPreview() == 0,
+              "App initializes pipeline before camera prepares resources");
+        check(camera.deinit() == 0 && pipeline.is_initialized(), "camera deinit leaves shared pipeline initialized");
+        check(camera.preparePreview() == 0 && camera.deinit() == 0, "same borrowed pipeline supports repeated camera use");
+        check(pipeline.deinit() == 0 && !pipeline.is_initialized(), "only App deinitializes pipeline");
+        check(camera.prepareRecording(sx_app::recording_request{}) == hal::CONTROL_INVALID_STATE,
+              "camera cannot reopen pipeline after App deinitializes it");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline pipeline(factory.create_pipeline_backend());
+        check(pipeline.init() == 0, "initialize shared graph");
+        const auto independent = std::make_shared<camera_node>("independent", false, factory.events);
+        check(pipeline.prepare_feature("independent", [&](hal::pipeline::resource_request& request) {
+            return request.acquire_node("independent", [independent] { return independent; });
+        }) == 0 && pipeline.start_feature("independent") == 0, "start another owner's feature");
+        {
+            sx_app::camera_service camera_service(factory, pipeline);
+            sx_app::uvc_service camera_uvc(factory, pipeline);
+            sx_app::video_coordinator camera(camera_service, camera_uvc, pipeline);
+            check(camera.preparePreview() == 0 && camera.startPreview() == 0 && camera.deinit() == 0,
+                  "camera cleans up only its features");
+        }
+        check(pipeline.is_initialized() && pipeline.get_feature_status("independent").running,
+              "camera destruction must not stop/deinit another feature");
+        check(std::find(factory.events.begin(), factory.events.end(), "stop independent") == factory.events.end(),
+              "no hidden whole-graph stop on camera cleanup");
+        check(pipeline.release_feature("independent") == 0 && pipeline.deinit() == 0,
+              "App releases remaining feature then closes graph");
+    }
+    // 覆盖初始配置恢复，以及方向重配替换后的恢复回调；两者均须脱离camera寿命。
+    for (const bool reconfigured : {false, true}) {
+        camera_factory factory;
+        factory.support_display_size = reconfigured;
+        factory.initial_rotation = hal::display_rotation::ROTATION_90;
+        hal::pipeline pipeline(factory.create_pipeline_backend());
+        check(pipeline.init() == 0, "initialize recovery graph");
+        {
+            sx_app::camera_service camera_service(factory, pipeline);
+            sx_app::uvc_service camera_uvc(factory, pipeline);
+            sx_app::video_coordinator camera(camera_service, camera_uvc, pipeline);
+            check(camera.preparePreview() == 0 && camera.startPreview() == 0, "prepare callback lifetime fixture");
+            if (reconfigured) {
+                factory.last_fb->rotation_status = hal::CONTROL_OK;
+                factory.last_fb->rotation = hal::display_rotation::ROTATION_0;
+                factory.last_fb->recommended_size = {170, 320};
+                const auto changes = factory.last_sensor->mode_changes;
+                check(camera.pollDisplayRotation() == 0 && factory.last_sensor->mode_changes > changes,
+                      "update persistent cleanup after source reconfiguration");
+            }
+            factory.fail_deinit_fb = true; // 保留尚未执行的SCL配置恢复，直到camera已经析构。
+        }
+        check(pipeline.get_feature_status("preview").exists && pipeline.is_initialized(),
+              "failed camera destructor preserves retained feature for App retry");
+        factory.fail_deinit_fb = false;
+        check(pipeline.release_feature("preview") == 0 && pipeline.deinit() == 0,
+              "App retries retained SCL cleanup after camera destruction without dangling this");
+    }
+    return;
+}
+}
+
+namespace {
+hal::preview_request preview_intent()
+{
+    return {{3840, 2160, 30, 1}, {true, {}, 170, 304}, false};
+}
+void test_pipeline_preview_preparation()
+{
+    {
+        camera_factory factory;
+        factory.support_display_size = true;
+        factory.initial_rotation = hal::display_rotation::ROTATION_90;
+        hal::pipeline pipeline;
+        hal::preview_preparation preparation;
+        check(pipeline.resolve_preview(factory, preview_intent(), preparation) == hal::CONTROL_INVALID_STATE &&
+              !preparation.valid() && factory.events.empty(), "resolve requires initialized graph");
+        check(pipeline.init() == 0 && pipeline.resolve_preview(factory, preview_intent(), preparation) == 0,
+              "pipeline resolves high-level preview intent");
+        check(preparation.valid() && preparation.source().width == 3840 && factory.events.empty() &&
+              !pipeline.get_feature_status("preview").exists, "resolve queries but never initializes or reserves media nodes");
+        const auto display = factory.last_fb;
+        check(factory.display_creations == 1, "resolve creates exactly one query display");
+        check(pipeline.resolve_preview(factory, preview_intent(), preparation) == hal::CONTROL_INVALID_STATE &&
+              preparation.valid(), "resolve does not overwrite a live preparation context");
+        hal::preview_preparation moved(std::move(preparation));
+        check(!preparation.valid() && moved.valid(), "preparation is move-only");
+        hal::preview_result result;
+        check(pipeline.prepare_preview(std::move(moved), result) == 0 && !moved.valid(), "prepare consumes context once");
+        check(factory.display_creations == 1 && pipeline.get_node(hal::HW_TYPE_LINUX_FB, 0) == display,
+              "pipeline reuses the same queried display for initialization");
+        check(result.output.width == 302 && result.output.height == 170 &&
+              pipeline.get_feature_status("preview").prepared && !pipeline.get_feature_status("preview").running,
+              "pipeline computes aligned aspect fit and prepares without streaming");
+        check(pipeline.prepare_preview(std::move(moved), result) == hal::CONTROL_INVALID_STATE,
+              "consumed context cannot replay a preparation");
+        check(pipeline.release_feature("preview") == 0 && pipeline.deinit() == 0, "direct preview cleanup");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline owner, other;
+        check(owner.init() == 0 && other.init() == 0, "initialize context ownership fixtures");
+        hal::preview_preparation preparation;
+        check(owner.resolve_preview(factory, preview_intent(), preparation) == 0, "resolve context for owner");
+        hal::preview_result result; result.output.width = 123;
+        check(other.prepare_preview(std::move(preparation), result) == hal::CONTROL_INVALID_STATE &&
+              !preparation.valid() && result.output.width == 123 && factory.events.empty(),
+              "another pipeline rejects context without publishing results or creating nodes");
+        check(owner.resolve_preview(factory, preview_intent(), preparation) == 0, "resolve same-thread-only fixture");
+        int status = 0;
+        std::thread wrong_thread([&] { status = owner.prepare_preview(std::move(preparation), result); });
+        wrong_thread.join();
+        check(status == hal::CONTROL_INVALID_STATE && !preparation.valid() && factory.events.empty(),
+              "prepare rejects cross-thread context use");
+        auto request = preview_intent(); request.preserve_source = true;
+        check(owner.resolve_preview(factory, request, preparation) == hal::CONTROL_INVALID_STATE && !preparation.valid(),
+              "preserve source cannot fabricate an absent sensor");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline pipeline;
+        check(pipeline.init() == 0, "initialize stale source fixture");
+        sx_app::camera_service camera_service(factory, pipeline);
+        sx_app::uvc_service camera_uvc(factory, pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, pipeline);
+        hal::preview_preparation preparation;
+        check(pipeline.resolve_preview(factory, preview_intent(), preparation) == 0, "resolve with no source");
+        check(camera.prepareRecording(sx_app::recording_request{}) == 0, "another feature creates source after resolve");
+        const auto sensor = factory.last_sensor;
+        const auto encoder = factory.last_encoder;
+        hal::preview_result result; result.output.width = 123;
+        check(pipeline.prepare_preview(std::move(preparation), result) == hal::CONTROL_WOULD_BLOCK &&
+              result.output.width == 123 && !pipeline.get_feature_status("preview").exists,
+              "stale source observation fails and rolls back only empty preview feature");
+        check(factory.last_sensor == sensor && factory.last_encoder == encoder && camera.getStatus().recording_prepared,
+              "stale preview preparation leaves old recording intact");
+        check(camera.deinit() == 0, "stale source fixture cleanup");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline pipeline;
+        check(pipeline.init() == 0, "initialize preserved source fixture");
+        sx_app::camera_service camera_service(factory, pipeline);
+        sx_app::uvc_service camera_uvc(factory, pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, pipeline);
+        check(camera.prepareRecording(sx_app::recording_request{}) == 0, "prepare preserved source");
+        factory.support_display_size = true; // 竖屏建议不能改变已准备的横向源。
+        const auto before = camera.getStatus().sensor.value();
+        auto request = preview_intent(); request.preserve_source = true;
+        hal::preview_preparation preparation;
+        check(pipeline.resolve_preview(factory, request, preparation) == 0 &&
+              preparation.source().width == before.width, "preserve source ignores display-driven sensor selection");
+        const auto display = factory.last_fb;
+        check(display->rotation_queries == 0, "preserve source matches prior no-orientation-query prepare behavior");
+        check(factory.last_sensor->set_mode({4096, 3072, 30, 1}) == 0, "simulate stale preserved source mode");
+        hal::preview_result result;
+        check(pipeline.prepare_preview(std::move(preparation), result) == hal::CONTROL_WOULD_BLOCK,
+              "preserved source mode change is rejected even if it covers old dimensions");
+        check(factory.last_sensor->set_mode(before) == 0 &&
+              pipeline.resolve_preview(factory, request, preparation) == 0 &&
+              pipeline.prepare_preview(std::move(preparation), result) == 0,
+              "fresh preserved source context prepares preview without switching sensor");
+        check(result.source.width == before.width && result.source.height == before.height &&
+              result.output.width == 170 && result.output.height == 94,
+              "portrait display fits landscape source instead of stretching it");
+        check(pipeline.release_feature("preview") == 0 && camera.deinit() == 0, "preserved source fixture cleanup");
+    }
+    for (const bool deferred_cleanup : {false, true}) {
+        camera_factory factory;
+        factory.fail_fb = true;
+        factory.fail_deinit_fb = deferred_cleanup;
+        hal::pipeline pipeline;
+        check(pipeline.init() == 0, "initialize late failure fixture");
+        hal::preview_preparation preparation;
+        check(pipeline.resolve_preview(factory, preview_intent(), preparation) == 0, "resolve late failure fixture");
+        hal::preview_result result; result.output.width = 123;
+        check(pipeline.prepare_preview(std::move(preparation), result) != 0 && !preparation.valid() &&
+              result.output.width == 123, "display init failure preserves caller result and consumes context");
+        check(pipeline.get_feature_status("preview").exists == deferred_cleanup,
+              "failed cleanup retains feature rather than pretending resources were released");
+        factory.fail_fb = factory.fail_deinit_fb = false;
+        check(pipeline.release_feature("preview") == 0 && pipeline.deinit() == 0,
+              "late failure cleanup can retry after preparation context is gone");
+    }
+    {
+        camera_factory factory;
+        factory.support_display_size = true;
+        factory.initial_rotation = hal::display_rotation::ROTATION_90;
+        factory.change_rotation_on_confirmation = true;
+        hal::pipeline pipeline;
+        check(pipeline.init() == 0, "initialize direction change fixture");
+        hal::preview_preparation preparation;
+        check(pipeline.resolve_preview(factory, preview_intent(), preparation) == 0, "resolve observed direction");
+        hal::preview_result result;
+        check(pipeline.prepare_preview(std::move(preparation), result) == hal::CONTROL_WOULD_BLOCK &&
+              !pipeline.get_feature_status("preview").exists && factory.display_creations == 1,
+              "second direction query detects rotation and rolls back without recreating display");
+    }
+    return;
+}
+}
+
+namespace {
+hal::recording_pipeline_request recording_intent()
+{
+    hal::recording_pipeline_request request;
+    request.initial_source = {3840, 2160, 30, 1};
+    request.selection = hal::video_encode_request{};
+    return request;
+}
+void test_pipeline_recording_preparation()
+{
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        hal::recording_preparation context;
+        check(graph.resolve_recording(factory, recording_intent(), context) == hal::CONTROL_INVALID_STATE &&
+              !context.valid() && factory.events.empty(), "recording resolution needs initialized pipeline");
+        check(graph.init() == 0 && graph.resolve_recording(factory, recording_intent(), context) == 0,
+              "pipeline resolves recording intent");
+        check(context.valid() && context.source().width == 3840 && !context.previous_source() &&
+              factory.events.empty() && !graph.get_feature_status("recording").exists,
+              "recording resolution initializes no nodes and reserves no feature");
+        check(graph.resolve_recording(factory, recording_intent(), context) == hal::CONTROL_INVALID_STATE &&
+              context.valid(), "recording resolution never replaces a live context");
+        hal::recording_preparation moved(std::move(context));
+        hal::recording_pipeline_result result;
+        check(!context.valid() && graph.prepare_recording(std::move(moved), result) == 0 && !moved.valid(),
+              "recording preparation consumes move-only context");
+        check(result.encoder.width == 3840 && result.encoder.height == 2160 &&
+              result.encoder.bitrate_bps == 83886080 && result.release_output.width == 3840 &&
+              graph.get_feature_status("recording").prepared && !graph.get_feature_status("recording").running &&
+              factory.recording_path.empty(), "pipeline selects encoding and prepares without opening recording file");
+        check(graph.prepare_recording(std::move(moved), result) == hal::CONTROL_INVALID_STATE,
+              "recording context cannot be replayed");
+        check(graph.release_feature("recording") == 0 && graph.deinit() == 0, "direct recording cleanup");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline owner, other;
+        check(owner.init() == 0 && other.init() == 0, "recording context ownership fixtures");
+        hal::recording_preparation context;
+        hal::recording_pipeline_result result; result.encoder.width = 123;
+        check(owner.resolve_recording(factory, recording_intent(), context) == 0 &&
+              other.prepare_recording(std::move(context), result) == hal::CONTROL_INVALID_STATE &&
+              !context.valid() && result.encoder.width == 123 && factory.events.empty(),
+              "recording context rejects other graph without publishing result");
+        check(owner.resolve_recording(factory, recording_intent(), context) == 0, "resolve recording thread fixture");
+        int status = 0;
+        std::thread wrong_thread([&] { status = owner.prepare_recording(std::move(context), result); return; });
+        wrong_thread.join();
+        check(status == hal::CONTROL_INVALID_STATE && !context.valid() && factory.events.empty(),
+              "recording context rejects another thread");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        check(graph.init() == 0, "exact recording fixture");
+        auto request = recording_intent();
+        request.selection->size_selection = hal::video_size_selection::explicit_size;
+        request.selection->encoder.width = 1280; request.selection->encoder.height = 720;
+        hal::recording_preparation context;
+        check(graph.resolve_recording(factory, request, context) == hal::CONTROL_UNSUPPORTED && !context.valid(),
+              "intent entry rejects size absent from recommended profile list");
+        request.selection.reset();
+        request.encoder = sx_app::recording_config{}.encoder;
+        request.encoder.width = 1280; request.encoder.height = 720;
+        request.source_override = hal::sensor_mode{3840, 2160, 30, 1};
+        hal::recording_pipeline_result result;
+        check(graph.resolve_recording(factory, request, context) == 0 &&
+              graph.prepare_recording(std::move(context), result) == 0 && result.encoder.width == 1280 &&
+              result.source.width == 3840, "exact rollback config keeps source override without profile-list filtering");
+        check(graph.release_feature("recording") == 0, "exact recording cleanup");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        check(graph.init() == 0, "recording stale-source fixture");
+        hal::recording_preparation context;
+        check(graph.resolve_recording(factory, recording_intent(), context) == 0, "resolve recording before source exists");
+        hal::preview_preparation preview;
+        hal::preview_result preview_result;
+        check(graph.resolve_preview(factory, preview_intent(), preview) == 0 &&
+              graph.prepare_preview(std::move(preview), preview_result) == 0 && graph.start_feature("preview") == 0,
+              "another feature creates source before recording prepare");
+        const auto source = graph.get_node(hal::HW_TYPE_SENSOR, 0);
+        factory.events.clear();
+        hal::recording_pipeline_result result; result.encoder.width = 123;
+        check(graph.prepare_recording(std::move(context), result) == hal::CONTROL_WOULD_BLOCK &&
+              result.encoder.width == 123 && factory.events.empty() &&
+              graph.get_feature_status("preview").running && graph.get_node(hal::HW_TYPE_SENSOR, 0) == source,
+              "stale recording context preserves running preview and source");
+        check(graph.release_feature("preview") == 0, "stale recording cleanup");
+    }
+    for (const bool encoder_failure : {false, true}) {
+        camera_factory factory;
+        hal::pipeline graph;
+        check(graph.init() == 0, "recording late-failure fixture");
+        sx_app::camera_service camera_service(factory, graph);
+        sx_app::uvc_service camera_uvc(factory, graph);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, graph);
+        check(camera.preparePreview() == 0 && camera.startPreview() == 0, "running preview before recording failure");
+        const auto source = graph.get_node(hal::HW_TYPE_SENSOR, 0);
+        hal::recording_preparation context;
+        check(graph.resolve_recording(factory, recording_intent(), context) == 0, "resolve late recording failure");
+        factory.fail_venc = encoder_failure; factory.fail_file = !encoder_failure;
+        hal::recording_pipeline_result result; result.encoder.width = 123;
+        check(graph.prepare_recording(std::move(context), result) != 0 && !context.valid() &&
+              result.encoder.width == 123 && !graph.get_feature_status("recording").exists &&
+              graph.get_feature_status("preview").running && graph.get_node(hal::HW_TYPE_SENSOR, 0) == source,
+              "late encoder or sink failure cleans only recording and preserves result");
+        check(camera.deinit() == 0, "recording late-failure preview cleanup");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        check(graph.init() == 0, "deferred recording cleanup fixture");
+        {
+            hal::recording_preparation context;
+            check(graph.resolve_recording(factory, recording_intent(), context) == 0, "resolve deferred recording fixture");
+            factory.fail_file = factory.fail_deinit_file = true;
+            hal::recording_pipeline_result result;
+            check(graph.prepare_recording(std::move(context), result) != 0 &&
+                  graph.get_feature_status("recording").exists, "failed recording cleanup retains resource ownership");
+        }
+        factory.fail_file = factory.fail_deinit_file = false;
+        check(graph.release_feature("recording") == 0 && graph.deinit() == 0,
+              "recording restore callback works after preparation context destruction");
+    }
+    {
+        camera_factory factory;
+        factory.support_display_size = true;
+        factory.initial_rotation = hal::display_rotation::ROTATION_90;
+        hal::pipeline graph;
+        check(graph.init() == 0, "recording late-direction fixture");
+        sx_app::camera_service camera_service(factory, graph);
+        sx_app::uvc_service camera_uvc(factory, graph);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, graph);
+        check(camera.preparePreview() == 0, "landscape preview before recording resolution");
+        hal::recording_preparation context;
+        check(graph.resolve_recording(factory, recording_intent(), context) == 0, "resolve landscape recording");
+        factory.last_fb->rotation = hal::display_rotation::ROTATION_0;
+        hal::recording_pipeline_result result; result.encoder.width = 123;
+        check(graph.prepare_recording(std::move(context), result) != 0 && result.encoder.width == 123 &&
+              !graph.get_feature_status("recording").exists && graph.get_feature_status("preview").prepared,
+              "recording selection rechecks display direction after upstream connection");
+        check(camera.deinit() == 0, "late recording direction cleanup");
+    }
+    {
+        camera_factory factory;
+        factory.support_display_size = true;
+        hal::pipeline graph;
+        check(graph.init() == 0, "recording exception recovery fixture");
+        sx_app::camera_service camera_service(factory, graph);
+        sx_app::uvc_service camera_uvc(factory, graph);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, graph);
+        check(camera.preparePreview() == 0 && camera.startPreview() == 0, "portrait preview before recording exception");
+        const auto source = factory.last_sensor;
+        factory.last_fb->rotation = hal::display_rotation::ROTATION_90;
+        factory.last_fb->recommended_size = {320, 170};
+        // 首次为早期能力查询，第二次为SCL绑定后的规格选择，第三次才创建实际编码节点。
+        factory.throw_on_encoder_creation = factory.encoder_creations + 3;
+        check(camera.prepareRecording(sx_app::recording_request{}) == hal::CONTROL_INVALID_STATE &&
+              !camera.getStatus().recording_prepared && !graph.get_feature_status("recording").exists &&
+              graph.get_feature_status("preview").running, "late preparation exception cannot publish default success");
+        hal::sensor_mode mode;
+        check(source->get_mode(mode) == 0 && mode.width == 1728 &&
+              !camera.getStatus().source_restore_pending,
+              "exception restores pre-coordination portrait sensor and clears recovery snapshot");
+        check(camera.deinit() == 0, "recording exception recovery cleanup");
+    }
+    return;
+}
+}
+
+namespace {
+void test_pipeline_uvc_stream_preparation()
 {
     const hal::uvc_stream_config h264{hal::video_codec::H264, 1920, 1080, 30, 1};
     {
         camera_factory factory;
-        sx_app::camera camera(factory);
+        factory.support_uvc = true;
+        hal::pipeline graph;
+        hal::uvc_stream_preparation context;
+        check(graph.resolve_uvc_stream(factory, h264, context) == hal::CONTROL_INVALID_STATE &&
+              !context.valid() && factory.events.empty(), "UVC media resolve requires initialized graph");
+        check(graph.init() == 0, "initialize UVC resolve fixture");
+        auto invalid = h264; invalid.codec = hal::video_codec::H265;
+        check(graph.resolve_uvc_stream(factory, invalid, context) == hal::CONTROL_INVALID_ARGUMENT &&
+              !context.valid() && factory.events.empty(), "invalid UVC format rejected before factory calls");
+        auto unsupported = h264; unsupported.width = 1280; unsupported.height = 720;
+        check(graph.resolve_uvc_stream(factory, unsupported, context) == hal::CONTROL_UNSUPPORTED &&
+              !context.valid() && !graph.get_feature_status("uvc").exists,
+              "UVC resolve never substitutes another size for unsupported host request");
+        factory.events.clear();
+        check(graph.resolve_uvc_stream(factory, h264, context) == 0 && context.valid() &&
+              context.source().width == 3840 && factory.events == std::vector<std::string>{"configure uvc"} &&
+              !graph.get_feature_status("uvc").exists && !graph.get_node(hal::HW_TYPE_SENSOR, 0),
+              "UVC resolve validates sink and selects source without initializing or reserving media nodes");
+        check(graph.resolve_uvc_stream(factory, h264, context) == hal::CONTROL_INVALID_STATE && context.valid(),
+              "UVC resolve cannot replace live context");
+        hal::uvc_stream_preparation moved(std::move(context));
+        hal::uvc_stream_pipeline_result result;
+        check(!context.valid() && graph.prepare_uvc_stream(std::move(moved), result) == 0 && !moved.valid(),
+              "UVC media prepare consumes move-only context");
+        check(result.source.width == 3840 && result.encoder.width == 1920 && result.encoder.height == 1080 &&
+              result.encoder.bitrate_bps == 31457280 && graph.get_feature_status("uvc").prepared &&
+              !graph.get_feature_status("uvc").running && factory.recording_path.empty(),
+              "UVC source may be larger but negotiated encoder size stays unchanged and prepare never streams");
+        check(graph.prepare_uvc_stream(std::move(moved), result) == hal::CONTROL_INVALID_STATE,
+              "consumed UVC context cannot replay");
+        check(graph.release_feature("uvc") == 0 && graph.deinit() == 0, "direct UVC media cleanup");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        hal::pipeline owner, other;
+        check(owner.init() == 0 && other.init() == 0, "initialize UVC context ownership fixtures");
+        hal::uvc_stream_preparation context;
+        hal::uvc_stream_pipeline_result result; result.encoder.width = 123;
+        check(owner.resolve_uvc_stream(factory, h264, context) == 0, "resolve owner UVC context");
+        factory.events.clear();
+        check(other.prepare_uvc_stream(std::move(context), result) == hal::CONTROL_INVALID_STATE &&
+              !context.valid() && result.encoder.width == 123 && factory.events.empty(),
+              "UVC context rejects another graph without touching caller output");
+        check(owner.resolve_uvc_stream(factory, h264, context) == 0, "resolve UVC thread fixture");
+        factory.events.clear();
+        int status = 0;
+        std::thread wrong_thread([&] { status = owner.prepare_uvc_stream(std::move(context), result); return; });
+        wrong_thread.join();
+        check(status == hal::CONTROL_INVALID_STATE && !context.valid() && factory.events.empty(),
+              "UVC context rejects another thread without initializing nodes");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize unsupported UVC preflight fixture");
+        sx_app::camera_service camera_service(factory, graph);
+        sx_app::uvc_service camera_uvc(factory, graph);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, graph);
+        check(camera.prepareRecording(sx_app::recording_request{}) == 0, "recording preheat before unsupported UVC query");
+        const auto source = graph.get_node(hal::HW_TYPE_SENSOR, 0);
+        hal::uvc_stream_preparation context;
+        factory.events.clear();
+        check(graph.resolve_uvc_stream(factory, h264, context) == hal::CONTROL_UNSUPPORTED &&
+              !context.valid() && factory.events.empty() && graph.get_feature_status("recording").prepared &&
+              graph.get_node(hal::HW_TYPE_SENSOR, 0) == source,
+              "unsupported UVC sink fails preflight without disposing recording preheat");
+        check(camera.deinit() == 0, "unsupported UVC preflight cleanup");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize UVC recording coordination fixture");
+        sx_app::camera_service camera_service(factory, graph);
+        sx_app::uvc_service camera_uvc(factory, graph);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, graph);
+        check(camera.prepareRecording(sx_app::recording_request{}) == 0, "recording preheat without preview");
+        const auto source = graph.get_node(hal::HW_TYPE_SENSOR, 0);
+        hal::uvc_stream_preparation context;
+        hal::uvc_stream_pipeline_result result; result.encoder.width = 123;
+        check(graph.resolve_uvc_stream(factory, h264, context) == 0, "preflight can inspect recording-owned source");
+        factory.events.clear();
+        check(graph.prepare_uvc_stream(std::move(context), result) == hal::CONTROL_RESOURCE_BUSY &&
+              result.encoder.width == 123 && factory.events.empty() && graph.get_feature_status("recording").prepared,
+              "UVC pipeline prepare requires App to withdraw recording before sharing encoder branch");
+        check(graph.resolve_uvc_stream(factory, h264, context) == 0 && camera.releaseRecording() == 0 &&
+              !graph.get_node(hal::HW_TYPE_SENSOR, 0), "normal preheat withdrawal may remove source after preflight");
+        check(graph.prepare_uvc_stream(std::move(context), result) == 0 &&
+              graph.get_node(hal::HW_TYPE_SENSOR, 0) != source && result.encoder.width == 1920,
+              "UVC can create selected source after legitimate recording-only withdrawal");
+        check(graph.release_feature("uvc") == 0 && camera.deinit() == 0, "recording-only takeover fixture cleanup");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize UVC stale source fixture");
+        sx_app::camera_service camera_service(factory, graph);
+        sx_app::uvc_service camera_uvc(factory, graph);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, graph);
+        hal::uvc_stream_preparation context;
+        hal::uvc_stream_pipeline_result result; result.encoder.width = 123;
+        check(graph.resolve_uvc_stream(factory, h264, context) == 0 && camera.preparePreview() == 0,
+              "another feature creates source after UVC preflight");
+        factory.events.clear();
+        check(graph.prepare_uvc_stream(std::move(context), result) == hal::CONTROL_WOULD_BLOCK &&
+              result.encoder.width == 123 && factory.events.empty() && graph.get_feature_status("preview").prepared,
+              "UVC rejects source appearing after resolve without changing preview");
+        check(graph.resolve_uvc_stream(factory, h264, context) == 0 && camera.releasePreview() == 0 &&
+              camera.preparePreview() == 0, "replace observed UVC source with new preview source");
+        factory.events.clear();
+        check(graph.prepare_uvc_stream(std::move(context), result) == hal::CONTROL_WOULD_BLOCK &&
+              result.encoder.width == 123 && factory.events.empty(), "UVC rejects replaced source identity");
+        check(camera.deinit() == 0, "UVC stale source fixture cleanup");
+    }
+    for (const auto codec : {hal::video_codec::H264, hal::video_codec::MJPEG}) {
+        camera_factory factory;
+        factory.support_uvc = true;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize shared preview UVC fixture");
+        sx_app::camera_service camera_service(factory, graph);
+        sx_app::uvc_service camera_uvc(factory, graph);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, graph);
+        check(camera.preparePreview() == 0 && camera.startPreview() == 0, "running preview before UVC media prepare");
+        const auto source = graph.get_node(hal::HW_TYPE_SENSOR, 0);
+        auto config = h264; config.codec = codec;
+        hal::uvc_stream_preparation context;
+        hal::uvc_stream_pipeline_result result;
+        check(graph.resolve_uvc_stream(factory, config, context) == 0 &&
+              graph.prepare_uvc_stream(std::move(context), result) == 0 && result.encoder.codec == codec &&
+              result.encoder.width == config.width && result.encoder.height == config.height &&
+              graph.start_feature("uvc") == 0, "UVC prepares and runs negotiated codec beside preview");
+        factory.events.clear();
+        check(graph.release_feature("uvc") == 0 && graph.get_feature_status("preview").running &&
+              graph.get_node(hal::HW_TYPE_SENSOR, 0) == source &&
+              std::find(factory.events.begin(), factory.events.end(), "stop sensor") == factory.events.end(),
+              "releasing UVC leaves shared preview source running");
+        check(camera.deinit() == 0, "shared preview UVC fixture cleanup");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true; factory.support_display_size = true;
+        factory.initial_rotation = hal::display_rotation::ROTATION_90;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize portrait UVC host selection fixture");
+        const hal::uvc_stream_config portrait{hal::video_codec::H264, 1080, 1920, 60, 2};
+        hal::uvc_stream_preparation context;
+        hal::uvc_stream_pipeline_result result;
+        check(graph.resolve_uvc_stream(factory, portrait, context) == 0 && context.source().width == 1728 &&
+              context.source().height == 3072 && factory.display_creations == 0,
+              "portrait UVC request selects same-aspect source independently of landscape display");
+        check(graph.prepare_uvc_stream(std::move(context), result) == 0 && result.encoder.width == 1080 &&
+              result.encoder.height == 1920 && result.encoder.fps_num == 60 && result.encoder.fps_den == 2,
+              "UVC prepare preserves host portrait dimensions and equivalent rational frame rate");
+        check(graph.release_feature("uvc") == 0, "portrait UVC host selection cleanup");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize UVC incompatible input fixture");
+        sx_app::camera_service camera_service(factory, graph);
+        sx_app::uvc_service camera_uvc(factory, graph);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, graph);
+        check(camera.preparePreview() == 0, "preview source before UVC ratio check");
+        hal::uvc_stream_preparation context;
+        check(graph.resolve_uvc_stream(factory, h264, context) == 0, "resolve UVC input ratio fixture");
+        const auto source = factory.last_sensor;
+        hal::sensor_mode baseline;
+        check(source->get_mode(baseline) == 0 && source->set_mode({4096, 3072, 30, 1}) == 0,
+              "simulate source with enough pixels but incompatible aspect ratio");
+        hal::uvc_stream_pipeline_result result; result.encoder.width = 123;
+        check(graph.prepare_uvc_stream(std::move(context), result) == hal::CONTROL_UNSUPPORTED &&
+              result.encoder.width == 123 && !graph.get_feature_status("uvc").exists &&
+              graph.get_feature_status("preview").prepared,
+              "UVC rejects actual SCL input ratio mismatch instead of stretching or cropping host stream");
+        check(source->set_mode(baseline) == 0 && camera.deinit() == 0, "UVC input ratio fixture cleanup");
+    }
+    for (const bool encoder_failure : {false, true}) {
+        camera_factory factory;
+        factory.support_uvc = true;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize UVC late failure fixture");
+        sx_app::camera_service camera_service(factory, graph);
+        sx_app::uvc_service camera_uvc(factory, graph);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, graph);
+        check(camera.preparePreview() == 0 && camera.startPreview() == 0, "running preview before UVC failure");
+        const auto source = graph.get_node(hal::HW_TYPE_SENSOR, 0);
+        hal::uvc_stream_preparation context;
+        check(graph.resolve_uvc_stream(factory, h264, context) == 0, "preflight before late UVC failure");
+        factory.fail_venc = encoder_failure; factory.fail_uvc_init = encoder_failure ? 0 : 1;
+        hal::uvc_stream_pipeline_result result; result.encoder.width = 123;
+        check(graph.prepare_uvc_stream(std::move(context), result) != 0 && !context.valid() &&
+              result.encoder.width == 123 && !graph.get_feature_status("uvc").exists &&
+              graph.get_feature_status("preview").running && graph.get_node(hal::HW_TYPE_SENSOR, 0) == source,
+              "late UVC encoder/sink failure preserves result and independent preview");
+        check(camera.deinit() == 0, "UVC late failure fixture cleanup");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize deferred UVC cleanup fixture");
+        {
+            hal::uvc_stream_preparation context;
+            check(graph.resolve_uvc_stream(factory, h264, context) == 0, "resolve deferred UVC cleanup");
+            factory.fail_uvc_init = 1; factory.fail_uvc_release = true;
+            hal::uvc_stream_pipeline_result result; result.encoder.width = 123;
+            check(graph.prepare_uvc_stream(std::move(context), result) == hal::CONTROL_IO_ERROR &&
+                  result.encoder.width == 123 && graph.get_feature_status("uvc").exists,
+                  "failed UVC cleanup retains feature and does not publish partial result");
+        }
+        factory.fail_uvc_release = false;
+        check(graph.release_feature("uvc") == 0 && graph.deinit() == 0,
+              "UVC SCL restore survives preparation context destruction");
+    }
+    return;
+}
+}
+
+namespace {
+void prepare_video_reconfiguration_fixture(camera_factory& factory, hal::pipeline& graph,
+    hal::preview_result& preview, hal::recording_pipeline_result* recording = nullptr)
+{
+    factory.support_display_size = true;
+    factory.initial_rotation = hal::display_rotation::ROTATION_90;
+    check(graph.init() == 0, "initialize video reconfiguration fixture");
+    hal::preview_preparation context;
+    check(graph.resolve_preview(factory, preview_intent(), context) == 0 &&
+          graph.prepare_preview(std::move(context), preview) == 0 && graph.start_feature("preview") == 0,
+          "prepare and start direct preview reconfiguration fixture");
+    if (recording) {
+        hal::recording_preparation recording_context;
+        check(graph.resolve_recording(factory, recording_intent(), recording_context) == 0 &&
+              graph.prepare_recording(std::move(recording_context), *recording) == 0,
+              "prepare recording preheat for joint video reconfiguration");
+    }
+    return;
+}
+hal::video_reconfiguration_request portrait_reconfiguration(const hal::preview_result& preview,
+    const hal::recording_pipeline_result* recording = nullptr)
+{
+    hal::video_reconfiguration_request request;
+    request.source = {1728, 3072, 30, 1};
+    request.preview = hal::preview_reconfiguration_request{{true, {}, 170, 302}, preview.release_output};
+    if (recording) {
+        hal::recording_reconfiguration_request intent;
+        intent.current = recording->encoder;
+        intent.selection = hal::video_encode_request{};
+        intent.release_output = recording->release_output;
+        request.recording = intent;
+    }
+    return request;
+}
+void test_pipeline_video_reconfiguration()
+{
+    {
+        hal::pipeline graph;
+        const auto not_ready = graph.reconfigure_video({});
+        check(not_ready.status == hal::CONTROL_INVALID_STATE && !not_ready.execution_attempted && !not_ready.encoder,
+              "video reconfiguration requires initialized graph and never publishes incomplete configuration");
+        check(graph.init() == 0, "initialize invalid video demand fixture");
+        const auto invalid = graph.reconfigure_video({});
+        check(invalid.status == hal::CONTROL_INVALID_ARGUMENT && !invalid.execution_attempted && !invalid.encoder,
+              "empty video demand rejected before transaction");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        hal::preview_result preview;
+        prepare_video_reconfiguration_fixture(factory, graph, preview);
+        const auto source = factory.last_sensor;
+        const auto scl = factory.last_scl;
+        const auto display = factory.last_fb;
+        const auto result = graph.reconfigure_video(portrait_reconfiguration(preview));
+        hal::sensor_mode mode;
+        hal::scl_output_config output;
+        check(result.status == 0 && result.execution_attempted && !result.encoder &&
+              source->get_mode(mode) == 0 && mode.width == 1728 && mode.height == 3072 &&
+              scl->get_output_config(kPreviewOutput, output) == 0 && output.width == 170 && output.height == 302 &&
+              graph.get_feature_status("preview").running && graph.get_node(hal::HW_TYPE_SENSOR, 0) == source &&
+              graph.get_node(hal::HW_TYPE_LINUX_FB, 0) == display,
+              "pipeline reconfigures preview source/output and restores prior running state on same objects");
+        check(graph.release_feature("preview") == 0 && graph.deinit() == 0, "preview-only reconfiguration cleanup");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        hal::preview_result preview;
+        hal::recording_pipeline_result recording;
+        prepare_video_reconfiguration_fixture(factory, graph, preview, &recording);
+        const auto source = factory.last_sensor;
+        const auto encoder = graph.get_node(hal::HW_TYPE_VENC, 0);
+        const auto result = graph.reconfigure_video(portrait_reconfiguration(preview, &recording));
+        check(result.status == 0 && result.execution_attempted && result.encoder &&
+              result.encoder->width == 1080 && result.encoder->height == 1920 &&
+              result.encoder->bitrate_bps == 31457280 && graph.get_feature_status("preview").running &&
+              graph.get_feature_status("recording").prepared && !graph.get_feature_status("recording").running &&
+              graph.get_node(hal::HW_TYPE_SENSOR, 0) == source && graph.get_node(hal::HW_TYPE_VENC, 0) == encoder &&
+              factory.recording_path.empty(), "joint video reconfiguration retains preheat ownership without starting recording");
+        check(graph.release_feature("recording") == 0 && graph.get_feature_status("preview").running &&
+              graph.release_feature("preview") == 0, "joint video reconfiguration independent cleanup");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        hal::preview_result preview;
+        hal::recording_pipeline_result recording;
+        prepare_video_reconfiguration_fixture(factory, graph, preview, &recording);
+        auto request = portrait_reconfiguration(preview, &recording);
+        request.recording->selection->size_selection = hal::video_size_selection::explicit_size;
+        request.recording->selection->encoder.width = 1920;
+        request.recording->selection->encoder.height = 1080;
+        factory.events.clear();
+        const auto result = graph.reconfigure_video(request);
+        check(result.status == hal::CONTROL_INVALID_ARGUMENT && !result.execution_attempted && !result.encoder &&
+              factory.events.empty() && graph.get_feature_status("preview").running,
+              "incompatible recording intent fails before any media stop or automatic-recovery barrier");
+        factory.events.clear();
+        const auto missing_participant = graph.reconfigure_video(portrait_reconfiguration(preview));
+        check(missing_participant.status == hal::CONTROL_RESOURCE_BUSY && missing_participant.execution_attempted &&
+              !missing_participant.encoder && factory.events.empty() && graph.get_feature_status("preview").running,
+              "video transaction retains existing shared-feature participation check before touching hardware");
+        check(graph.release_feature("recording") == 0 && graph.release_feature("preview") == 0,
+              "video reconfiguration preflight fixture cleanup");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        hal::preview_result preview;
+        hal::recording_pipeline_result recording;
+        prepare_video_reconfiguration_fixture(factory, graph, preview, &recording);
+        const auto source = factory.last_sensor;
+        factory.last_encoder->fail_next_config = true;
+        const auto result = graph.reconfigure_video(portrait_reconfiguration(preview, &recording));
+        hal::sensor_mode mode;
+        hal::venc_config config;
+        check(result.status != 0 && result.execution_attempted && !result.encoder &&
+              graph.reconfiguration_status() == 0 && source->get_mode(mode) == 0 && mode.width == 3840 &&
+              factory.last_encoder->get_config(config) == 0 && config.width == recording.encoder.width &&
+              graph.get_feature_status("preview").running && graph.get_feature_status("recording").prepared,
+              "late encoder reconfiguration failure restores source/configuration and publishes no target result");
+        check(graph.release_feature("recording") == 0 && graph.release_feature("preview") == 0,
+              "late video reconfiguration failure cleanup");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        hal::preview_result preview;
+        prepare_video_reconfiguration_fixture(factory, graph, preview);
+        factory.fail_stop_fb = true;
+        const auto failed = graph.reconfigure_video(portrait_reconfiguration(preview));
+        check(failed.status != 0 && failed.execution_attempted && !failed.encoder && graph.reconfiguration_status() != 0,
+              "video reconfiguration retains callbacks when stopping or rollback cannot complete");
+        factory.fail_stop_fb = false;
+        check(graph.retry_reconfiguration() == 0 && graph.get_feature_status("preview").running &&
+              graph.release_feature("preview") == 0, "retained video recovery callbacks work after call returns");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        hal::preview_result preview;
+        prepare_video_reconfiguration_fixture(factory, graph, preview);
+        unsigned queries = 0;
+        factory.last_sensor->before_mode_query = [&] {
+            check(graph.get_feature_status("preview").prepared, "video demand query can inspect graph without deadlock");
+            check(graph.stop_feature("preview") == hal::CONTROL_WOULD_BLOCK,
+                  "video demand keeps control ownership during unlocked device query");
+            ++queries;
+            return;
+        };
+        const auto result = graph.reconfigure_video(portrait_reconfiguration(preview));
+        factory.last_sensor->before_mode_query = {};
+        check(result.status == 0 && queries > 0 && graph.get_feature_status("preview").running,
+              "video demand queries release state mutex while keeping competing controls blocked");
+        check(graph.release_feature("preview") == 0, "video demand query reentry fixture cleanup");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        hal::preview_result preview;
+        hal::recording_pipeline_result recording;
+        prepare_video_reconfiguration_fixture(factory, graph, preview, &recording);
+        auto request = portrait_reconfiguration(preview, &recording);
+        request.source = preview.source;
+        request.preview->output = preview.output;
+        auto exact = recording.encoder; exact.width = 1280; exact.height = 720;
+        request.recording->exact_encoder = exact;
+        request.recording->exact_output = hal::scl_output_config{true, {}, 1280, 720};
+        const auto restored = graph.reconfigure_video(request);
+        check(restored.status == 0 && restored.encoder && restored.encoder->width == 1280,
+              "exact recording snapshot bypasses recommended profile-list filtering");
+        request.recording->current = *restored.encoder;
+        request.recording->selection.reset();
+        request.recording->exact_encoder.reset(); request.recording->exact_output.reset();
+        const auto unchanged = graph.reconfigure_video(request);
+        check(unchanged.status == 0 && unchanged.encoder && unchanged.encoder->width == 1280 &&
+              unchanged.encoder->height == 720, "display-only reconfiguration preserves old exact off-list encoding");
+        check(graph.release_feature("recording") == 0 && graph.release_feature("preview") == 0,
+              "legacy exact reconfiguration fixture cleanup");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize recording-only reconfiguration fixture");
+        hal::recording_preparation context;
+        hal::recording_pipeline_result recording;
+        check(graph.resolve_recording(factory, recording_intent(), context) == 0 &&
+              graph.prepare_recording(std::move(context), recording) == 0, "recording-only preheat");
+        auto request = portrait_reconfiguration({}, &recording); request.preview.reset();
+        const auto changed = graph.reconfigure_video(request);
+        check(changed.status == 0 && changed.encoder && changed.encoder->width == 1080 &&
+              !graph.get_feature_status("preview").exists && graph.get_feature_status("recording").prepared,
+              "recording-only source reconfiguration does not invent preview ownership");
+        request.source = recording.source;
+        request.recording->current = *changed.encoder;
+        request.recording->exact_encoder = recording.encoder;
+        request.recording->exact_output = hal::scl_output_config{true, {}, 3840, 2160};
+        const auto restored = graph.reconfigure_video(request);
+        check(restored.status == 0 && restored.encoder && restored.encoder->width == 3840 &&
+              graph.release_feature("recording") == 0, "exact snapshot restores recording-only source and output");
+    }
+    return;
+}
+}
+
+namespace {
+void test_uvc_stream_session_extraction()
+{
+    const hal::uvc_stream_config config{hal::video_codec::H264, 1920, 1080, 30, 1};
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        hal::pipeline graph;
+        sx_app::uvc_stream_session stream(factory, graph);
+        check(factory.events.empty(), "constructing UVC media session performs no hardware operations");
+        hal::uvc_stream_preparation context;
+        check(stream.resolve(config, context) == hal::CONTROL_INVALID_STATE && !context.valid(),
+              "UVC media component does not initialize caller-owned pipeline implicitly");
+        check(graph.init() == 0 && stream.resolve(config, context) == 0, "resolve independent UVC media session");
+        auto state = stream.status();
+        check(!state.resources_ready && !state.resources_present && !state.running && !state.config,
+              "UVC media resolution does not publish prepared state or reserve resources");
+        check(stream.prepare(std::move(context)) == 0, "prepare UVC media independently of camera/USB service");
+        state = stream.status();
+        check(state.resources_ready && state.resources_present && !state.running && !state.cleanup_required &&
+              state.config && hal::same_uvc_config(*state.config, config) && factory.recording_path.empty(),
+              "UVC session exposes negotiated stream but prepare does not start or create recording file");
+        check(stream.request_keyframe() == hal::CONTROL_INVALID_STATE && stream.start() == 0 && stream.status().running,
+              "UVC session starts only prepared media and guards keyframe while stopped");
+        factory.fail_uvc_stop = true;
+        check(stream.release_resources() != 0 && stream.status().resources_present,
+              "UVC session retains pipeline ownership after stop failure");
+        factory.fail_uvc_stop = false;
+        check(stream.release_resources() == 0 && !stream.status().resources_present && !stream.status().running &&
+              !stream.status().resources_ready && stream.status().config.has_value(),
+              "resource release keeps logical config cache until coordinator completes cross-business recovery");
+        check(graph.deinit() == 0, "independent UVC media session cleanup");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize UVC session late-prepare failure fixture");
+        sx_app::uvc_stream_session stream(factory, graph);
+        hal::uvc_stream_preparation context;
+        check(stream.resolve(config, context) == 0, "resolve before independent UVC late failure");
+        factory.fail_uvc_init = 1; factory.fail_uvc_release = true;
+        check(stream.prepare(std::move(context)) == hal::CONTROL_IO_ERROR, "inject independent UVC sink init failure");
+        const auto state = stream.status();
+        check(!state.resources_ready && state.resources_present && state.cleanup_required && !state.config &&
+              state.cleanup_status != hal::CONTROL_OK, "UVC component distinguishes failed preparation from retained resources");
+        factory.fail_uvc_release = false;
+        check(stream.release_resources() == 0 && !stream.status().resources_present && graph.deinit() == 0,
+              "independent media cleanup retry needs no camera object");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize retained session cleanup fixture");
+        {
+            sx_app::uvc_stream_session stream(factory, graph);
+            hal::uvc_stream_preparation context;
+            check(stream.resolve(config, context) == 0, "resolve retained session cleanup fixture");
+            factory.fail_uvc_init = 1; factory.fail_uvc_release = true;
+            check(stream.prepare(std::move(context)) != 0 && graph.get_feature_status("uvc").exists,
+                  "retain failed media feature until explicit cleanup can succeed");
+        }
+        factory.fail_uvc_release = false;
+        check(graph.release_feature("uvc") == 0 && graph.deinit() == 0,
+              "pipeline cleanup callbacks survive UVC media component destruction");
+    }
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize compatibility coordinator recovery fixture");
+        sx_app::camera_service camera_service(factory, graph);
+        sx_app::uvc_service camera_uvc(factory, graph);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, graph);
+        check(camera.prepareRecording(sx_app::recording_request{}) == 0, "recording preheat before coordinated start failure");
+        factory.fail_uvc_start = true;
+        factory.on_uvc_start = [&] { factory.fail_file = true; return; };
+        check(camera.startUvc(config) == hal::CONTROL_IO_ERROR, "UVC actual start fails before preheat restoration failure");
+        const auto pending = camera.getStatus();
+        check(pending.uvc_restore_pending && !pending.uvc_resources_present && !pending.uvc_stream_resources_ready &&
+              pending.uvc && hal::same_uvc_config(*pending.uvc, config) && !pending.recording_prepared &&
+              camera.prepareRecording(sx_app::recording_request{}) == hal::CONTROL_RESOURCE_BUSY,
+              "coordinator preserves cached stream config and recovery barrier after media release but failed recording restore");
+        factory.fail_file = factory.fail_uvc_start = false;
+        factory.on_uvc_start = {};
+        check(camera.stopUvc() == 0 && camera.getStatus().recording_prepared &&
+              !camera.getStatus().uvc_restore_pending && !camera.getStatus().uvc && camera.deinit() == 0,
+              "coordinator retries original preheat restoration then clears logical UVC cache at original transaction point");
+    }
+    return;
+}
+}
+
+namespace {
+struct protocol_probe {
+    bool app_alive = false, callbacks_finished = true, prepared = false;
+    unsigned creations = 0, preparations = 0, releases = 0, aborts = 0, app_queries = 0;
+    bool destroyed_after_app = false;
+};
+class composition_app final : public sx_app::application_control {
+public:
+    explicit composition_app(protocol_probe& probe) : m_probe(probe) { m_probe.app_alive = true; }
+    ~composition_app() override { m_probe.app_alive = false; }
+    sx_app::submission submit(const sx_app::camera_command&) override { check(m_probe.app_alive, "live App for protocol submit"); return {}; }
+    sx_app::test_submission submit(const sx_app::start_test_command&) override { return {}; }
+    bool submit(const sx_app::stop_test_command&) override { return false; }
+    sx_app::gimbal_command_reply submit(const sx_app::gimbal_command&) override { return {}; }
+    std::optional<sx_app::camera_result> query_camera_command_result(std::uint64_t) const override { return {}; }
+    sx_app::camera_control_snapshot query_camera_status() const override {
+        check(m_probe.app_alive, "protocol cannot query destroyed App"); ++m_probe.app_queries; return {};
+    }
+    std::optional<sx_app::test_snapshot> query_test_status() const override { return {}; }
+    sx_app::gimbal_snapshot query_gimbal_status() const override { return {}; }
+private:
+    protocol_probe& m_probe;
+};
+class composition_usb final : public hal::uvc_device {
+public:
+    explicit composition_usb(protocol_probe& probe) : probe(probe) {}
+    int prepare(hal::uvc_event_handler&, const std::string&) override { return hal::CONTROL_UNSUPPORTED; }
+    int preparation_status() const override { return hal::CONTROL_INVALID_STATE; }
+    void request_release() override { return; }
+    int release() override { return hal::CONTROL_OK; }
+    protocol_probe& probe;
+};
+class composition_protocol final : public sx_app::uvc_protocol {
+public:
+    composition_protocol(sx_app::application_control& app, std::unique_ptr<hal::uvc_device> usb, protocol_probe& probe)
+        : m_app(app), m_usb(std::move(usb)), m_probe(probe) { ++m_probe.creations; }
+    ~composition_protocol() override {
+        check(m_probe.callbacks_finished, "protocol callbacks joined before owner destruction");
+        m_probe.destroyed_after_app = !m_probe.app_alive;
+    }
+    int prepareUvc(const std::string&) override {
+        if (!m_probe.prepared) { ++m_probe.preparations; m_probe.prepared = true; m_probe.callbacks_finished = false; }
+        return hal::CONTROL_OK;
+    }
+    int preparation_status() const override { return m_probe.prepared ? hal::CONTROL_OK : hal::CONTROL_INVALID_STATE; }
+    void beginReleaseUvc() override { m_app.query_camera_status(); return; }
+    int releaseUvc() override { ++m_probe.releases; m_probe.prepared = false; m_probe.callbacks_finished = true; return 0; }
+    int abort() override { ++m_probe.aborts; m_probe.prepared = false; m_probe.callbacks_finished = true; return 0; }
+    void tick() override { return; }
+    void wait_for_work(std::chrono::milliseconds) override { return; }
+    bool settled() const override { return true; }
+    int cleanup_status() const override { return 0; }
+private:
+    sx_app::application_control& m_app;
+    std::unique_ptr<hal::uvc_device> m_usb;
+    protocol_probe& m_probe;
+};
+std::unique_ptr<sx_app::uvc_protocol> create_composition_protocol(sx_app::application_control& app,
+    std::unique_ptr<hal::uvc_device> usb)
+{
+    auto* backend = dynamic_cast<composition_usb*>(usb.get());
+    check(backend != nullptr, "composition protocol receives owned HAL device");
+    auto& probe = backend->probe;
+    return std::make_unique<composition_protocol>(app, std::move(usb), probe);
+}
+void test_explicit_service_composition()
+{
+    {
+        camera_factory factory;
+        factory.support_uvc = true;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize independent service cleanup fixture");
+        sx_app::uvc_service uvc(factory, graph);
+        hal::uvc_stream_preparation context;
+        const hal::uvc_stream_config config{hal::video_codec::H264, 1920, 1080, 30, 1};
+        check(uvc.resolveStream(config, context) == 0 && uvc.prepareStream(std::move(context)) == 0 &&
+              uvc.startStream() == 0, "App starts independent UVC service media");
+        const auto source = graph.get_node(hal::HW_TYPE_SENSOR, 0);
+        {
+            sx_app::camera_service camera(factory, graph);
+            check(camera.preparePreview(true) == 0 && camera.startPreview() == 0,
+                  "camera service can share source under explicit preserve-source policy");
+            factory.events.clear();
+        }
+        check(graph.get_feature_status("uvc").running && graph.get_node(hal::HW_TYPE_SENSOR, 0) == source &&
+              !graph.get_feature_status("preview").exists &&
+              std::find(factory.events.begin(), factory.events.end(), "stop sensor") == factory.events.end(),
+              "destroying camera service releases only own preview and preserves UVC owner");
+        check(uvc.releaseStreamResources() == 0, "App independently releases UVC media");
+        uvc.completeStreamRelease();
+        check(graph.deinit() == 0, "independent service cleanup fixture complete");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize optional USB protocol fixture");
+        sx_app::uvc_service uvc(factory, graph);
+        protocol_probe probe;
+        composition_app app(probe);
+        check(uvc.prepareUvc(app) == hal::CONTROL_UNSUPPORTED && uvc.settled() && uvc.releaseUvc() == 0 &&
+              !uvc.streamStatus().resources_present && factory.events.empty(),
+              "Web-only composition has no protocol dependency or hidden media preparation");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize App-before-protocol binding fixture");
+        protocol_probe probe;
+        {
+            sx_app::uvc_service uvc(factory, graph, std::make_unique<composition_usb>(probe), create_composition_protocol);
+            check(probe.creations == 0 && factory.events.empty(), "UVC service construction defers App-dependent protocol creation");
+            {
+                composition_app app(probe);
+                sx_app::uvc_protocol_scope scope(uvc);
+                check(uvc.prepareUvc(app) == 0 && uvc.prepareUvc(app) == 0 && probe.creations == 1 &&
+                      probe.preparations == 1 && !uvc.streamStatus().resources_present && factory.events.empty(),
+                      "late USB binding registers once and never chooses Sensor or media format");
+                uvc.beginReleaseUvc();
+                check(uvc.settled() && uvc.releaseUvc() == 0, "explicit framework shutdown while App alive");
+                scope.dismiss();
+            }
+            check(!probe.app_alive && probe.callbacks_finished && probe.aborts == 0,
+                  "normal release finishes callbacks before App destruction without emergency abort");
+        }
+        check(probe.destroyed_after_app && probe.app_queries == 1,
+              "App-owned UVC service can be destroyed later without protocol accessing stale App");
+    }
+    {
+        camera_factory factory;
+        hal::pipeline graph;
+        check(graph.init() == 0, "initialize exceptional USB scope fixture");
+        protocol_probe probe;
+        {
+            sx_app::uvc_service uvc(factory, graph, std::make_unique<composition_usb>(probe), create_composition_protocol);
+            try {
+                composition_app app(probe);
+                sx_app::uvc_protocol_scope scope(uvc);
+                check(uvc.prepareUvc(app) == 0, "USB prepared before simulated App exception");
+                throw std::runtime_error("injected App exception");
+            } catch (const std::runtime_error&) {}
+            check(!probe.app_alive && probe.callbacks_finished && probe.aborts == 1 && probe.app_queries == 1,
+                  "exception scope returns business control and joins callbacks before App is destroyed");
+        }
+        check(probe.destroyed_after_app, "late service destruction after exceptional shutdown is independent from App lifetime");
+    }
+    return;
+}
+}
+
+int main()
+{
+    test_app_owned_pipeline();
+    test_pipeline_preview_preparation();
+    test_pipeline_recording_preparation();
+    test_pipeline_uvc_stream_preparation();
+    test_pipeline_video_reconfiguration();
+    test_uvc_stream_session_extraction();
+    test_explicit_service_composition();
+    const hal::uvc_stream_config h264{hal::video_codec::H264, 1920, 1080, 30, 1};
+    {
+        camera_factory factory;
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.prepareRecording(sx_app::recording_request{}) == 0, "prepare recording without UVC support");
         factory.events.clear();
         check(camera.startUvc(h264) == hal::CONTROL_UNSUPPORTED, "unsupported sink rejected before takeover");
@@ -405,7 +1497,11 @@ int main()
     for (const auto codec : {hal::video_codec::H264, hal::video_codec::MJPEG}) {
         camera_factory factory;
         factory.support_uvc = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         auto config = h264; config.codec = codec;
         check(camera.preparePreview() == 0 && camera.startPreview() == 0 &&
             camera.prepareRecording(sx_app::recording_request{}) == 0, "prepare preview and recording preheat");
@@ -431,7 +1527,11 @@ int main()
     {
         camera_factory factory;
         factory.support_uvc = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.prepareRecording(sx_app::recording_request{}) == 0 && camera.startRecording() == 0,
             "prepare active recording");
         factory.events.clear();
@@ -443,7 +1543,11 @@ int main()
     {
         camera_factory factory;
         factory.support_uvc = true; factory.support_display_size = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.preparePreview() == 0 && camera.startPreview() == 0 &&
             camera.prepareRecording(sx_app::recording_request{}) == 0, "portrait preheat for takeover rollback");
         const auto before = camera.getStatus();
@@ -461,7 +1565,11 @@ int main()
     {
         camera_factory factory;
         factory.support_uvc = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.prepareRecording(sx_app::recording_request{}) == 0,
             "recording preheat before UVC actual start failure");
         factory.fail_uvc_start = true;
@@ -473,7 +1581,11 @@ int main()
     {
         camera_factory factory;
         factory.support_uvc = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.startUvc(h264) == 0, "UVC works without preview preparation");
         factory.fail_uvc_stop = true;
         check(camera.stopUvc() != 0 && camera.getStatus().uvc_resources_present &&
@@ -489,7 +1601,11 @@ int main()
     {
         camera_factory factory;
         factory.support_uvc = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.prepareRecording(sx_app::recording_request{}) == 0, "preheat before rollback cleanup failure");
         factory.fail_uvc_init = 1; factory.fail_uvc_release = true;
         check(camera.startUvc(h264) != 0 && camera.getStatus().uvc_restore_pending &&
@@ -502,7 +1618,11 @@ int main()
     {
         camera_factory factory;
         factory.support_uvc = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         sx_app::camera_controller controller(camera);
         sx_app::camera_command command;
         command.operation = sx_app::camera_operation::start_uvc; command.uvc = h264;
@@ -517,7 +1637,11 @@ int main()
     {
         camera_factory factory;
         factory.support_uvc = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.preparePreview() == 0 && camera.startPreview() == 0, "baseline without orientation capability");
         const auto baseline = camera.getStatus();
         const hal::uvc_stream_config portrait{hal::video_codec::H264, 1080, 1920, 30, 1};
@@ -531,7 +1655,11 @@ int main()
     {
         camera_factory factory;
         factory.support_uvc = true; factory.support_display_size = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.preparePreview() == 0 && camera.startPreview() == 0 && camera.startUvc(h264) == 0,
             "landscape UVC over portrait preview");
         factory.last_scl->fail_next_config = true;
@@ -547,7 +1675,11 @@ int main()
         camera_factory factory;
         factory.support_uvc = true; factory.support_display_size = true;
         factory.initial_rotation = hal::display_rotation::ROTATION_90;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.preparePreview() == 0 && camera.startPreview() == 0, "live presentation fixture");
         if (uvc) { check(camera.startUvc(h264) == 0, "start live UVC fixture"); }
         else { check(camera.prepareRecording(sx_app::recording_request{}) == 0 && camera.startRecording() == 0,
@@ -586,7 +1718,11 @@ int main()
     {
         camera_factory factory;
         factory.support_display_size = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.preparePreview() == 0 && camera.prepareRecording(sx_app::recording_request{}) == 0 &&
               camera.startRecording() == 0 && camera.stopRecording() == 0,
               "prepare stopped recording preheat for single-node regression");
@@ -640,7 +1776,11 @@ int main()
                 return enabled ? set_direction(rotation) : hal::CONTROL_INVALID_STATE;
             }
         } orientation(factory);
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.preparePreview() == 0 && camera.startPreview() == 0 &&
               camera.prepareRecording(sx_app::recording_request{}) == 0, "prepare rotation session fixture");
         sx_app::camera_controller control(camera, &orientation);
@@ -676,7 +1816,11 @@ int main()
     // 独占控制会话不抢占实际录像；录像停止后的预热可以交给长任务。
     {
         camera_factory factory;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.prepareRecording(sx_app::recording_request{}) == 0 && camera.startRecording() == 0,
               "record before exclusive session checks");
         sx_app::camera_controller control(camera);
@@ -692,7 +1836,11 @@ int main()
     {
         camera_factory factory;
         factory.support_display_size = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.prepareRecording(sx_app::recording_request{}) == 0, "portrait recording preheat alone");
         const auto source = factory.last_sensor;
         const auto encoder = factory.last_encoder;
@@ -711,7 +1859,11 @@ int main()
     {
         camera_factory factory;
         factory.support_display_size = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         sx_app::recording_request request;
         request.size_selection = sx_app::recording_size_selection::explicit_size;
         request.encoder.width = 1080; request.encoder.height = 1920;
@@ -748,7 +1900,11 @@ int main()
     {
         camera_factory factory;
         factory.support_display_size = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         sx_app::recording_request request;
         request.size_selection = sx_app::recording_size_selection::explicit_size;
         request.encoder.width = 1080; request.encoder.height = 1920;
@@ -796,7 +1952,11 @@ int main()
     {
         camera_factory factory;
         factory.support_display_size = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.preparePreview() == 0 && camera.startPreview() == 0,
               "preview for failed preparation cleanup");
         factory.last_fb->rotation = hal::display_rotation::ROTATION_90;
@@ -819,7 +1979,11 @@ int main()
     {
         camera_factory factory;
         factory.support_display_size = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.preparePreview() == 0 && camera.startPreview() == 0,
               "initial portrait source follows screen before first start");
         factory.last_fb->rotation = hal::display_rotation::ROTATION_90;
@@ -856,7 +2020,11 @@ int main()
     {
         camera_factory factory;
         factory.support_display_size = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.preparePreview() == 0, "prepare preview before automatic preheat");
         factory.last_fb->rotation = hal::display_rotation::ROTATION_90;
         factory.last_fb->recommended_size = {320, 170};
@@ -926,7 +2094,11 @@ int main()
     }
     {
         camera_factory factory;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         sx_app::recording_request request;
         sx_app::recording_capabilities capabilities;
         capabilities.sensor = {123, 456, 1, 1};
@@ -1011,7 +2183,11 @@ int main()
     {
         camera_factory factory;
         factory.support_display_size = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.preparePreview() == 0, "prepare stopped preview for retained-node resize");
         const auto original_scl = factory.last_scl;
         const auto original_fb = factory.last_fb;
@@ -1081,7 +2257,11 @@ int main()
     {
         camera_factory factory;
         factory.support_display_size = true;
-        sx_app::camera camera(factory);
+        hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+        check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service camera_service(factory, camera_pipeline);
+        sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+        sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
         check(camera.preparePreview() == 0 && camera.startPreview() == 0,
               "running preview for retained reconfiguration");
         const auto original_scl = factory.last_scl;
@@ -1111,7 +2291,11 @@ int main()
     }
     {
         camera_factory rotation_factory;
-        sx_app::camera rotation_camera(rotation_factory);
+        hal::pipeline rotation_camera_pipeline(rotation_factory.create_pipeline_backend());
+        check(rotation_camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service rotation_camera_service(rotation_factory, rotation_camera_pipeline);
+        sx_app::uvc_service rotation_camera_uvc(rotation_factory, rotation_camera_pipeline);
+        sx_app::video_coordinator rotation_camera(rotation_camera_service, rotation_camera_uvc, rotation_camera_pipeline);
         check(rotation_camera.pollDisplayRotation() == hal::CONTROL_INVALID_STATE,
               "rotation polling requires prepared preview");
         check(rotation_camera.preparePreview() == 0, "prepare rotation polling fixture");
@@ -1141,7 +2325,11 @@ int main()
     }
     {
         camera_factory failed_factory;
-        sx_app::camera failed_camera(failed_factory);
+        hal::pipeline failed_camera_pipeline(failed_factory.create_pipeline_backend());
+        check(failed_camera_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service failed_camera_service(failed_factory, failed_camera_pipeline);
+        sx_app::uvc_service failed_camera_uvc(failed_factory, failed_camera_pipeline);
+        sx_app::video_coordinator failed_camera(failed_camera_service, failed_camera_uvc, failed_camera_pipeline);
         failed_factory.creation_status = hal::CONTROL_RESOURCE_BUSY;
         check(failed_camera.preparePreview() == hal::CONTROL_RESOURCE_BUSY,
               "camera preserves factory resource conflict");
@@ -1167,7 +2355,11 @@ int main()
     // 直接使用功能接口：准备不启动，停止后可重启，释放后可重新准备。
     {
         camera_factory preview_factory;
-        sx_app::camera preview(preview_factory);
+        hal::pipeline preview_pipeline(preview_factory.create_pipeline_backend());
+        check(preview_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service preview_service(preview_factory, preview_pipeline);
+        sx_app::uvc_service preview_uvc(preview_factory, preview_pipeline);
+        sx_app::video_coordinator preview(preview_service, preview_uvc, preview_pipeline);
         check(preview.startPreview() == hal::CONTROL_INVALID_STATE,
               "startPreview before preparation must fail");
         check(preview.preparePreview() == 0, "preparePreview");
@@ -1238,7 +2430,11 @@ int main()
     }
 
     camera_factory factory;
-    sx_app::camera camera(factory);
+    hal::pipeline camera_pipeline(factory.create_pipeline_backend());
+    check(camera_pipeline.init() == 0, "initialize App-owned pipeline");
+    sx_app::camera_service camera_service(factory, camera_pipeline);
+    sx_app::uvc_service camera_uvc(factory, camera_pipeline);
+    sx_app::video_coordinator camera(camera_service, camera_uvc, camera_pipeline);
     check(camera.start() == hal::CONTROL_INVALID_STATE, "start before init must fail");
     check(camera.init() == 0, "initialize preview");
     check(factory.events == std::vector<std::string>{"init sensor", "init isp", "connect sensor",
@@ -1288,7 +2484,11 @@ int main()
           "camera must be reusable after cleanup");
     {
         camera_factory recording_factory;
-        sx_app::camera recording(recording_factory);
+        hal::pipeline recording_pipeline(recording_factory.create_pipeline_backend());
+        check(recording_pipeline.init() == 0, "initialize App-owned pipeline");
+        sx_app::camera_service recording_service(recording_factory, recording_pipeline);
+        sx_app::uvc_service recording_uvc(recording_factory, recording_pipeline);
+        sx_app::video_coordinator recording(recording_service, recording_uvc, recording_pipeline);
         sx_app::recording_config config;
         check(recording.startRecording() == hal::CONTROL_INVALID_STATE, "record before prepare");
         auto invalid = config;

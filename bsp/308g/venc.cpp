@@ -5,6 +5,7 @@
 #include "sv_venc_jpeg.h"
 #include "sv_venc_dev.h"
 #include <cstdint>
+#include <mutex>
 
 namespace bsp_308g {
 namespace {
@@ -69,7 +70,32 @@ public:
         return this->destroy_chn();
     }
 
+    bool attach(encoded_consumer* consumer) override
+    {
+        std::lock_guard<std::mutex> lock(m_consumer_mutex);
+        if (!consumer || (m_consumer && m_consumer != consumer)) { return false; }
+        m_consumer = consumer;
+        return true;
+    }
+    bool detach(encoded_consumer* consumer) override
+    {
+        std::lock_guard<std::mutex> lock(m_consumer_mutex);
+        if (m_consumer && m_consumer != consumer) { return false; }
+        m_consumer = nullptr;
+        return true;
+    }
 protected:
+    void do_extend_process_before_send_out(mem_pool::buf_ptr& buffer) override
+    {
+        Encoder::do_extend_process_before_send_out(buffer);
+        if (!buffer || buffer->get_len() <= 0) { return; }
+        const auto* metadata = reinterpret_cast<const sv::ext64byte*>(buffer->get_ext64byte());
+        std::lock_guard<std::mutex> lock(m_consumer_mutex);
+        if (m_consumer && metadata) {
+            m_consumer->receive_video(buffer->get_data(), buffer->get_len(), metadata->timestamp);
+        }
+        return;
+    }
     bool start() override { return start_capture(); }
     bool stop() override { return stop_capture(); }
 
@@ -141,6 +167,8 @@ private:
         return matches;
     }
 
+    std::mutex m_consumer_mutex;
+    encoded_consumer* m_consumer = nullptr;
     bool m_capture_started = false;
 };
 

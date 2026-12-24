@@ -33,6 +33,7 @@ private:
     std::shared_ptr<sv::sv_venc> m_bsp;
     // 启动尝试前即置位，失败后也必须经过 stop 清理。
     bool m_active = false;
+    hal::node* m_encoded_consumer = nullptr;
 };
 
 }

@@ -6,12 +6,15 @@
 #include "hal/hal_scl.h"
 #include "recording_config.h"
 #include "hal/hal_uvc.h"
+#include "hal/hal_av_recorder.h"
 #include <optional>
 #include <string>
 
 namespace sx_app {
 // camera业务状态；设备信息查询失败时单独返回查询状态，不伪造零尺寸。
 struct camera_status {
+    bool board_recording_supported = false;
+    hal::av_recording_status board_recording;
     bool orientation_test_supported{false}; // controller合并可选平台测试能力，不由camera操作BSP。
     std::optional<hal::display_rotation> test_rotation;
     bool uvc_stream_resources_ready{false}; // 仅本次视频链路，不表示USB服务prepared。

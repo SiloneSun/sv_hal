@@ -1,4 +1,4 @@
-#include "uvc_service.h"
+#include "uvc_protocol_adapter.h"
 #include "utils/logging.h"
 #include <algorithm>
 #include <cstring>
@@ -10,6 +10,8 @@ constexpr std::size_t kWireSize = 64;
 constexpr unsigned kTimeUnitUs = 100;
 constexpr unsigned kTurnBackOperation = 12;
 constexpr unsigned kTurnBackCapabilityBit = 7;
+constexpr unsigned kStartRecording = 13, kStopRecording = 14, kRecordingStatus = 15;
+constexpr unsigned kRecordingSupportedBit = 8, kRecordingActiveBit = 9, kH264StreamingBit = 10;
 std::uint64_t read_le(const std::uint8_t* p, unsigned count)
 {
     std::uint64_t v = 0;
@@ -28,7 +30,7 @@ std::uint64_t new_session()
     return value ? value : 1;
 }
 }
-int uvc_service::run_camera_control(const camera_command& command, std::optional<hal::exposure_status>& exposure)
+int uvc_protocol_adapter::run_camera_control(const camera_command& command, std::optional<hal::exposure_status>& exposure)
 {
     const auto accepted = app.submit(command);
     if (accepted.status != submission_status::accepted) { return hal::CONTROL_RESOURCE_BUSY; }
@@ -50,7 +52,7 @@ int uvc_service::run_camera_control(const camera_command& command, std::optional
         changed.wait_for(lock, std::chrono::milliseconds(5));
     }
 }
-int uvc_service::control(hal::uvc_control_target target, hal::uvc_control_query query,
+int uvc_protocol_adapter::control(hal::uvc_control_target target, hal::uvc_control_query query,
     std::uint8_t* data, std::size_t& length)
 {
     std::lock_guard<std::mutex> guard(control_mutex);
@@ -111,7 +113,7 @@ int uvc_service::control(hal::uvc_control_target target, hal::uvc_control_query 
     write_le(data, std::max(std::uint32_t(1), us / kTimeUnitUs), 4);
     return 0;
 }
-void uvc_service::control_disconnected()
+void uvc_protocol_adapter::control_disconnected()
 {
     std::lock_guard<std::mutex> guard(control_mutex);
     if (control_token) {
@@ -120,11 +122,11 @@ void uvc_service::control_disconnected()
         command.token = control_token;
         app.submit(command);
     }
-    control_token = control_session = control_sequence = control_request_id = 0;
+    control_token = control_session = control_sequence = control_request_id = recording_request_id = 0;
     last_control_reply = {}; last_control_request = {};
     return;
 }
-int uvc_service::vendor_control(std::uint8_t* data, std::size_t&, bool set)
+int uvc_protocol_adapter::vendor_control(std::uint8_t* data, std::size_t&, bool set)
 {
     // SVC1: [magic4,op1,reserved3,session8,request4,axes6,speed2,reserved36].
     // 回复: magic/op/session/request，status@20,id@24,completed@32,
@@ -140,7 +142,7 @@ int uvc_service::vendor_control(std::uint8_t* data, std::size_t&, bool set)
     const auto op = data[4];
     const auto session = read_le(data + 8, 8);
     const auto request = std::uint32_t(read_le(data + 16, 4));
-    if (!request || op > kTurnBackOperation) { return hal::CONTROL_INVALID_ARGUMENT; }
+    if (!request || op > kRecordingStatus) { return hal::CONTROL_INVALID_ARGUMENT; }
     if (op != 0 && (!control_session || session != control_session)) { return hal::CONTROL_INVALID_STATE; }
     if (op == 0 && session) { return hal::CONTROL_INVALID_ARGUMENT; }
     if (op != 9 && std::any_of(data + 20, data + 28, [](std::uint8_t b) { return b != 0; })) { return hal::CONTROL_INVALID_ARGUMENT; }
@@ -156,9 +158,19 @@ int uvc_service::vendor_control(std::uint8_t* data, std::size_t&, bool set)
         if (control_token) {
             command.operation = app_gimbal_operation::relinquish; command.token = control_token; app.submit(command);
         }
-        control_token = control_sequence = 0;
+        control_token = control_sequence = recording_request_id = 0;
         control_session = new_session();
-    } else if (op != 11) {
+    } else if (op == kStartRecording || op == kStopRecording) {
+        camera_command recording;
+        recording.operation = op == kStartRecording ? camera_operation::start_board_recording : camera_operation::stop_board_recording;
+        const auto accepted = app.submit(recording);
+        switch (accepted.status) {
+        case submission_status::accepted: status = hal::CONTROL_OK; id = recording_request_id = accepted.id; break;
+        case submission_status::queue_full: status = hal::CONTROL_WOULD_BLOCK; break;
+        case submission_status::exclusively_owned: status = hal::CONTROL_RESOURCE_BUSY; break;
+        default: status = hal::CONTROL_INVALID_STATE; break;
+        }
+    } else if (op != 11 && op != kRecordingStatus) {
         static constexpr app_gimbal_operation operations[] = {
             app_gimbal_operation::stop, app_gimbal_operation::initialize, app_gimbal_operation::release,
             app_gimbal_operation::enable, app_gimbal_operation::disable, app_gimbal_operation::recenter,
@@ -188,19 +200,41 @@ int uvc_service::vendor_control(std::uint8_t* data, std::size_t&, bool set)
         }
     }
     const auto state = app.query_gimbal_status();
+    const auto camera = app.query_camera_status();
+    const bool recording_operation = op >= kStartRecording;
+    std::uint64_t completed_recording = 0;
+    int recording_result = hal::CONTROL_WOULD_BLOCK;
+    if (recording_request_id) {
+        const auto result = app.query_camera_command_result(recording_request_id);
+        if (!result) { recording_result = hal::CONTROL_INVALID_STATE; completed_recording = recording_request_id; }
+        else if (result->state == request_state::completed || result->state == request_state::cancelled) {
+            completed_recording = recording_request_id;
+            recording_result = result->camera_status.value_or(hal::CONTROL_INVALID_STATE);
+        }
+    }
+    if (op == kRecordingStatus) { id = recording_request_id; }
     last_control_reply = {};
     auto* reply = last_control_reply.data();
     std::memcpy(reply, "SVC1", 4); reply[4] = op;
     write_le(reply + 8, control_session, 8); write_le(reply + 16, request, 4);
     write_le(reply + 20, std::uint32_t(status), 4); write_le(reply + 24, id, 8);
-    write_le(reply + 32, state.completed_id, 8); write_le(reply + 40, std::uint32_t(state.completed_status), 4);
+    write_le(reply + 32, recording_operation ? completed_recording : state.completed_id, 8);
+    write_le(reply + 40, std::uint32_t(recording_operation ? recording_result : state.completed_status), 4);
     const unsigned flags = unsigned(state.supported) | (unsigned(state.device.initialized) << 1) |
         (unsigned(state.device.motors_enabled) << 2) | (unsigned(state.busy) << 3) |
         (unsigned(state.device.link_fault) << 4) | (unsigned(state.stop_unconfirmed) << 5) |
         (unsigned(state.device.motors_known) << 6) |
-        (unsigned(state.capabilities.turn_back) << kTurnBackCapabilityBit);
+        (unsigned(state.capabilities.turn_back) << kTurnBackCapabilityBit) |
+        (unsigned(camera.camera.board_recording_supported) << kRecordingSupportedBit) |
+        (unsigned(camera.camera.board_recording.active) << kRecordingActiveBit) |
+        (unsigned(camera.camera.uvc_running && camera.camera.uvc && camera.camera.uvc->codec == hal::video_codec::H264) << kH264StreamingBit);
     write_le(reply + 44, flags, 4);
-    if (op != 9 && op != 11) { SV_LOG_INFO("uvc.control", "XU op=%u request=%u accepted_status=%d id=%llu", op, request, status, (unsigned long long)id); }
+    // 新增尾部字段；旧客户端忽略。13..15的id/completed仅属于相机队列。
+    write_le(reply + 48, static_cast<unsigned>(camera.camera.board_recording.state), 4);
+    write_le(reply + 52, std::uint32_t(camera.camera.board_recording.error), 4);
+    write_le(reply + 56, std::min<std::uint64_t>(camera.camera.board_recording.video_frames, UINT32_MAX), 4);
+    write_le(reply + 60, std::min<std::uint64_t>(camera.camera.board_recording.audio_frames, UINT32_MAX), 4);
+    if (op != 9 && op != 11 && op != kRecordingStatus) { SV_LOG_INFO("uvc.control", "XU op=%u request=%u accepted_status=%d id=%llu", op, request, status, (unsigned long long)id); }
     return 0; // USB传输成功；业务接收/执行结果在回复中独立表示。
 }
 }

@@ -8,7 +8,7 @@ node_factory::~node_factory() = default;
 
 node_creation_result node_factory::create_hal_adaptor(HW_TYPE type, node_id id)
 {
-    if (type <= HW_TYPE_UNKNOWN || type > HW_TYPE_UVC_SINK) {
+    if (type <= HW_TYPE_UNKNOWN || type > HW_TYPE_AV_RECORDER) {
         return {CONTROL_INVALID_ARGUMENT, nullptr};
     }
     const auto supported = query_node_support(type, id);

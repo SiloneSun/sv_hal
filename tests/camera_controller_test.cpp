@@ -39,7 +39,11 @@ void test_close_during_execution()
 {
     using namespace sx_app;
     waiting_factory factory;
-    camera device(factory);
+    hal::pipeline device_pipeline(factory.create_pipeline_backend());
+    check(device_pipeline.init() == 0);
+    camera_service camera(factory, device_pipeline);
+    uvc_service uvc(factory, device_pipeline);
+    video_coordinator device(camera, uvc, device_pipeline);
     camera_controller control(device);
     const auto active = control.submit({camera_operation::prepare_preview, {}});
     const auto pending = control.submit({camera_operation::stop_preview, {}});
@@ -78,7 +82,11 @@ int main()
     using namespace sx_app;
     test_close_during_execution();
     unsupported_factory factory;
-    camera device(factory);
+    hal::pipeline device_pipeline(factory.create_pipeline_backend());
+    check(device_pipeline.init() == 0);
+    camera_service camera(factory, device_pipeline);
+    uvc_service uvc(factory, device_pipeline);
+    video_coordinator device(camera, uvc, device_pipeline);
     camera_controller control(device);
     camera_control& endpoint = control;
     const auto token = control.acquire_session();

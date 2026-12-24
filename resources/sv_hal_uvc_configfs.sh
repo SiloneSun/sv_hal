@@ -1,10 +1,29 @@
 #!/bin/sh
 # 来源：SDK source/iford/uvc/uvc_device_demo/resource/gadget-uvc-configfs.sh。
-# 本项目独立副本：纯UVC、MJPEG/H264、30fps；不修改共享脚本。
-# 会断开旧USB网络；先停止旧UVC/HID应用，配置后启动prog_hal_demo2。
-# 无参数执行，不在应用中自动调用。
-if [ "$#" -ne 0 ]; then echo "Usage: sh sv_hal_uvc_configfs.sh" >&2; exit 2; fi
-set -- -a1 -e0 -c0 -p0
+# 本项目独立副本；先停止旧应用，配置后启动prog_hal_demo2。
+# 无参数保持纯UVC；uvc-uac启用视频+MIC；uac只启用MIC。会断开旧USB网络。
+SV_HAL_UAC_CHANNELS=${SV_HAL_UAC_CHANNELS:-2}
+case "$SV_HAL_UAC_CHANNELS" in
+    1) UAC_CHANNEL_MASK=0x01 ;;
+    2) UAC_CHANNEL_MASK=0x03 ;;
+    *) echo "SV_HAL_UAC_CHANNELS must be 1 or 2" >&2; exit 2 ;;
+esac
+if [ "$#" -gt 1 ]; then echo "Usage: sh sv_hal_uvc_configfs.sh [uvc|uvc-uac|uac]" >&2; exit 2; fi
+case "${1:-uvc}" in
+    uvc) set -- -a1 -d0 -e0 -c0 -p0 ;;
+    uvc-uac) set -- -a1 -d1 -e0 -c0 -p0 ;;
+    uac) set -- -a0 -d1 -e0 -c0 -p0 ;;
+    *) echo "Usage: sh sv_hal_uvc_configfs.sh [uvc|uvc-uac|uac]" >&2; exit 2 ;;
+esac
+
+# 关键命令失败即停止；配置函数必须直接调用，避免if/||抑制函数内的失败退出。
+set -e
+
+fail()
+{
+    echo "USB configuration failed: $*" >&2
+    exit 1
+}
 
 USB_DEVICE_DIR=/sys/kernel/config/usb_gadget/s-star
 USB_CONFIGS_DIR=/sys/kernel/config/usb_gadget/s-star/configs/default.1
@@ -434,17 +453,18 @@ config_rndis()
 
 config_uac()
 {
-    # audio_play_mode/req_number
-    # c_srate/c_chmask/c_ssize/c_mpsize
-    # p_srate/p_chmask/p_ssize/p_mpsize
-    mkdir ${USB_FUNCTIONS_DIR}/uac1.instance0
-    echo 0x02  > ${USB_FUNCTIONS_DIR}/uac1.instance0/req_number # speaker is 0x01, mic is 0x02, mic&&speaker is 0x03
-    echo 0x00  > ${USB_FUNCTIONS_DIR}/uac1.instance0/c_chmask # capture channel mask, 1chn is 0x01, 2chn is 0x03
-    echo 48000 > ${USB_FUNCTIONS_DIR}/uac1.instance0/c_srate # capture samplrate
-    echo 0x02  > ${USB_FUNCTIONS_DIR}/uac1.instance0/c_ssize # capture sample size, 16bit is 0x02, only 16bit can set
-    echo 0x03  > ${USB_FUNCTIONS_DIR}/uac1.instance0/p_chmask # playback channel mask
-    echo 48000 > ${USB_FUNCTIONS_DIR}/uac1.instance0/p_srate # playback samplrate
-    echo 0x02  > ${USB_FUNCTIONS_DIR}/uac1.instance0/p_ssize # playback sample size
+    # V03首版16kHz，与hal::kUacSampleRate及DMIC采集一致，不做重采样。
+    uac_sample_rate=16000
+    # 本SDK的p方向是设备送MIC到PC；关闭c方向（PC扬声器）。
+    uac_path=${USB_FUNCTIONS_DIR}/uac1.instance0
+    mkdir "$uac_path" || return 1
+    echo 0x02 > "$uac_path/req_number" || return 1
+    echo 0x00 > "$uac_path/c_chmask" || return 1
+    echo "$uac_sample_rate" > "$uac_path/c_srate" || return 1
+    echo 0x02 > "$uac_path/c_ssize" || return 1
+    echo "$UAC_CHANNEL_MASK" > "$uac_path/p_chmask" || return 1
+    echo "$uac_sample_rate" > "$uac_path/p_srate" || return 1
+    echo 0x02 > "$uac_path/p_ssize" || return 1
 }
 
 ###########################################HID CONFIG######################################################
@@ -541,27 +561,40 @@ config_clear()
 
     # 判断UVC设备是否正在被使用
     if [ -e /dev/video0 ]; then
-        fuser /dev/video0 2>/dev/null && echo "video0 is in use, please close the process using it first."
+        if fuser /dev/video0 >/dev/null 2>&1; then
+            fail "video0 is in use; stop the application first"
+        fi
     fi
 
     # 判断ACM设备是否正在被使用
     if [ -e /dev/ttyGS0 ]; then
-        fuser /dev/ttyGS0 2>/dev/null && echo "ttyGS0 is in use, please close the process using it first."
+        if fuser /dev/ttyGS0 >/dev/null 2>&1; then
+            fail "ttyGS0 is in use; stop its owner first"
+        fi
     fi
 
-    echo "" > ${USB_DEVICE_DIR}/UDC
+    # 上次准备失败可能尚未绑定；内核对未绑定gadget再次解绑可返回ENODEV。
+    old_udc=$(cat "$USB_DEVICE_DIR/UDC")
+    if [ -n "$old_udc" ]; then
+        echo "" > "$USB_DEVICE_DIR/UDC"
+    fi
+    old_udc=$(cat "$USB_DEVICE_DIR/UDC")
+    [ -z "$old_udc" ] || fail "old gadget is still bound"
 
-    for i in `ls ${USB_CONFIGS_DIR}/ | grep ".instance"`
-    do
-        rm ${USB_CONFIGS_DIR}/$i
+    for link in "$USB_CONFIGS_DIR"/*; do
+        if [ -L "$link" ]; then rm "$link"; fi
     done
 
     #clear for ffs bulk
     if [ -e /dev/usb-ffs/${FFS_NAME} ]; then
         umount /dev/usb-ffs/${FFS_NAME}
         rmdir /dev/usb-ffs/${FFS_NAME}
-        rm ${USB_CONFIGS_DIR}/ffs.${FFS_NAME}
-        rmdir ${USB_FUNCTIONS_DIR}/ffs.${FFS_NAME}
+        if [ -L "${USB_CONFIGS_DIR}/ffs.${FFS_NAME}" ]; then
+            rm "${USB_CONFIGS_DIR}/ffs.${FFS_NAME}"
+        fi
+        if [ -d "${USB_FUNCTIONS_DIR}/ffs.${FFS_NAME}" ]; then
+            rmdir "${USB_FUNCTIONS_DIR}/ffs.${FFS_NAME}"
+        fi
     fi
 
     if [ -d $USB_CONFIGS_DIR/strings/0x409 ]; then
@@ -571,8 +604,10 @@ config_clear()
         rmdir  $USB_CONFIGS_DIR
     fi
 
-    for i in `ls $USB_FUNCTIONS_DIR | grep .instance`; do
-        if [ -n `echo $i | grep uvc` ]; then
+    for function_path in "$USB_FUNCTIONS_DIR"/*; do
+        [ -d "$function_path" ] || continue
+        i=${function_path##*/}
+        case "$i" in uvc.*)
             rm -f $USB_FUNCTIONS_DIR/$i/control/class/fs/default
             rm -f $USB_FUNCTIONS_DIR/$i/control/class/ss/default
             rm -f $USB_FUNCTIONS_DIR/$i/streaming/class/fs/default
@@ -586,28 +621,46 @@ config_clear()
             rm -f $USB_FUNCTIONS_DIR/$i/streaming/header/default/av1
 
             if [ -d $USB_FUNCTIONS_DIR/$i/streaming/uncompressed/yuyv ]; then
-                rmdir $USB_FUNCTIONS_DIR/$i/streaming/uncompressed/yuyv/*p
+                for frame in "$function_path/streaming/uncompressed/yuyv"/*p; do
+                    [ -d "$frame" ] || continue
+                    rmdir "$frame"
+                done
                 rmdir $USB_FUNCTIONS_DIR/$i/streaming/uncompressed/yuyv
             fi
             if [ -d $USB_FUNCTIONS_DIR/$i/streaming/uncompressed/nv12 ]; then
-                rmdir $USB_FUNCTIONS_DIR/$i/streaming/uncompressed/nv12/*p
+                for frame in "$function_path/streaming/uncompressed/nv12"/*p; do
+                    [ -d "$frame" ] || continue
+                    rmdir "$frame"
+                done
                 rmdir $USB_FUNCTIONS_DIR/$i/streaming/uncompressed/nv12
             fi
             if [ -d $USB_FUNCTIONS_DIR/$i/streaming/mjpeg/default ]; then
-                rmdir $USB_FUNCTIONS_DIR/$i/streaming/mjpeg/default/*p
+                for frame in "$function_path/streaming/mjpeg/default"/*p; do
+                    [ -d "$frame" ] || continue
+                    rmdir "$frame"
+                done
                 rmdir $USB_FUNCTIONS_DIR/$i/streaming/mjpeg/default
             fi
             if [ -d $USB_FUNCTIONS_DIR/$i/streaming/framebase/h264 ]; then
-                rmdir $USB_FUNCTIONS_DIR/$i/streaming/framebase/h264/*p
+                for frame in "$function_path/streaming/framebase/h264"/*p; do
+                    [ -d "$frame" ] || continue
+                    rmdir "$frame"
+                done
                 rmdir $USB_FUNCTIONS_DIR/$i/streaming/framebase/h264
             fi
             if [ -d $USB_FUNCTIONS_DIR/$i/streaming/framebase/h265 ]; then
-                rmdir $USB_FUNCTIONS_DIR/$i/streaming/framebase/h265/*p
+                for frame in "$function_path/streaming/framebase/h265"/*p; do
+                    [ -d "$frame" ] || continue
+                    rmdir "$frame"
+                done
                 rmdir $USB_FUNCTIONS_DIR/$i/streaming/framebase/h265
             fi
 
             if [ -d $USB_FUNCTIONS_DIR/$i/streaming/framebase/av1 ]; then
-                rmdir $USB_FUNCTIONS_DIR/$i/streaming/framebase/av1/*p
+                for frame in "$function_path/streaming/framebase/av1"/*p; do
+                    [ -d "$frame" ] || continue
+                    rmdir "$frame"
+                done
                 rmdir $USB_FUNCTIONS_DIR/$i/streaming/framebase/av1
             fi
 
@@ -618,8 +671,8 @@ config_clear()
                 rmdir $USB_FUNCTIONS_DIR/$i/streaming/header/default
             fi
 
-        fi
-        rmdir $USB_FUNCTIONS_DIR/$i
+        ;; esac
+        rmdir "$function_path"
     done
 
     if [ -d $USB_DEVICE_DIR/strings/0x409 ]; then
@@ -723,11 +776,10 @@ main()
     echo "FFS:$USB_FFS_FUNCTION_ENABLE"
     echo "CDC ACM:$ACM_FUNCTION_ENABLE"
     echo "MASS STORAGE:$MASS_STORAGE_ENABLE"
-    if [ -d /sys/kernel/config/usb_gadget ]; then
-        umount /sys/kernel/config
+    # 已挂载时复用，避免其他gadget存在时umount失败后仍继续。
+    if [ ! -d /sys/kernel/config/usb_gadget ]; then
+        mount -t configfs none /sys/kernel/config
     fi
-
-    mount -t configfs none /sys/kernel/config
     mkdir $USB_DEVICE_DIR
     mkdir $USB_CONFIGS_DIR
     mkdir ${USB_DEVICE_DIR}/strings/0x409
@@ -760,12 +812,12 @@ main()
     do
         config_uvc
         ln -s ${USB_FUNCTIONS_DIR}/uvc.instance${UVC_STREAM_INDEX} ${USB_CONFIGS_DIR}/uvc.instance${UVC_STREAM_INDEX}
-        let UVC_STREAM_INDEX++
+        UVC_STREAM_INDEX=$((UVC_STREAM_INDEX + 1))
     done
 
     if [ $UAC_FUNCTION_ENABLE -gt 0 ]; then
         config_uac
-        ln -s ${USB_FUNCTIONS_DIR}/uac1.instance0 ${USB_CONFIGS_DIR}/uac1.instance0
+        ln -s ${USB_FUNCTIONS_DIR}/uac1.instance0 ${USB_CONFIGS_DIR}/uac1.instance0 || exit 1
     fi
 
     # functions
@@ -818,9 +870,31 @@ main()
     echo 0x0200 > ${USB_DEVICE_DIR}/bcdUSB
     echo $USB_DEVICE_PID > ${USB_DEVICE_DIR}/idProduct
     echo $USB_DEVICE_VID > ${USB_DEVICE_DIR}/idVendor
-    UDC=`ls /sys/class/udc/ | head -n 1`
-    echo $UDC > ${USB_DEVICE_DIR}/UDC
-    echo "UDC configuration is done"
+    # 绑定前检查所请求的功能均已加入配置，且UAC格式与应用一致。
+    if [ "$UVC_FUNCTION_ENABLE" -gt 0 ]; then
+        [ -L "$USB_CONFIGS_DIR/uvc.instance0" ] && [ -d "$USB_CONFIGS_DIR/uvc.instance0" ] || fail "UVC configuration link missing"
+    fi
+    if [ "$UAC_FUNCTION_ENABLE" -gt 0 ]; then
+        [ -L "$USB_CONFIGS_DIR/uac1.instance0" ] && [ -d "$USB_CONFIGS_DIR/uac1.instance0" ] || fail "UAC configuration link missing"
+        uac_path=$USB_FUNCTIONS_DIR/uac1.instance0
+        [ "$(cat "$uac_path/p_srate")" = 16000 ] || fail "UAC rate readback differs from 16000"
+        [ "$(( $(cat "$uac_path/p_chmask") ))" -eq "$((UAC_CHANNEL_MASK))" ] || fail "UAC channels readback mismatch"
+        [ "$(( $(cat "$uac_path/p_ssize") ))" -eq 2 ] || fail "UAC sample size readback mismatch"
+        [ "$(( $(cat "$uac_path/c_chmask") ))" -eq 0 ] || fail "unexpected UAC speaker direction"
+    fi
+    UDC=
+    for controller in /sys/class/udc/*; do
+        [ -d "$controller" ] || continue
+        [ -z "$UDC" ] || fail "multiple UDCs found; controller selection required"
+        UDC=${controller##*/}
+    done
+    [ -n "$UDC" ] || fail "no USB device controller found"
+    echo "$UDC" > "${USB_DEVICE_DIR}/UDC" || fail "UDC binding failed"
+    if [ "$(cat "${USB_DEVICE_DIR}/UDC")" != "$UDC" ]; then
+        echo "" > "${USB_DEVICE_DIR}/UDC"
+        fail "UDC binding readback mismatch"
+    fi
+    echo "UDC configuration is done (bound to $UDC; PC enumeration still requires a USB connection)"
 }
 
-main $@
+main "$@"

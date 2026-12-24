@@ -16,6 +16,14 @@ public:
     sx_app::camera_control_snapshot query_status() const override { return {}; }
     unsigned calls{0};
 };
+class audio_endpoint final : public sx_app::uac_control {
+public:
+    unsigned calls = 0;
+    sx_app::uac_submission submit(const sx_app::uac_command&) override { ++calls; return {0, 73}; }
+    std::optional<sx_app::uac_result> query(std::uint64_t id) const override
+    { if (id != 73) { return std::nullopt; } return sx_app::uac_result{73, true, 0}; }
+    sx_app::uac_snapshot snapshot() const override { sx_app::uac_snapshot s; s.supported = true; return s; }
+};
 class test_endpoint final : public sx_app::test_control {
 public:
     sx_app::test_submission start_test(const sx_app::test_config&) override {
@@ -74,8 +82,73 @@ int main()
 {
     using namespace sx_app;
     camera_endpoint camera; test_endpoint tests;
+    {
+        // 不提供任何模块也能构造/查询；start之前不接受提交。
+        application_controller empty;
+        check(empty.submit(camera_command{}).status == submission_status::closed);
+        check(empty.submit(gimbal_command{}).status == hal::CONTROL_INVALID_STATE);
+        check(!empty.query_camera_command_result(42) && !empty.query_test_status());
+        check(!empty.query_camera_status().accepting && empty.query_camera_status().state_query_status == hal::CONTROL_UNSUPPORTED);
+        check(!empty.query_gimbal_status().supported && !empty.query_uac_status().supported);
+        check(empty.start() == 0 && empty.start() == 0);
+        check(empty.submit(camera_command{}).status == submission_status::closed);
+        check(empty.submit(gimbal_command{}).status == hal::CONTROL_UNSUPPORTED);
+        check(empty.submit(uac_command{}).status == hal::CONTROL_UNSUPPORTED);
+        check(empty.submit(start_test_command{}).status == test_submission_status::unavailable);
+        check(!empty.submit(stop_test_command{1}));
+        empty.close(); empty.close();
+        check(empty.start() == hal::CONTROL_INVALID_STATE);
+        check(empty.push_camera(camera) == hal::CONTROL_INVALID_STATE);
+    }
+    {
+        // 初始化入口可逐项接入，旧入口不能被另一对象覆盖。
+        camera_endpoint another_camera;
+        audio_endpoint audio, another_audio;
+        test_endpoint another_test;
+        application_controller assembling;
+        check(assembling.push_camera(camera) == 0 && assembling.push_camera(camera) == 0);
+        check(assembling.push_camera(another_camera) == hal::CONTROL_RESOURCE_BUSY);
+        check(assembling.push_tests(tests) == 0 && assembling.push_tests(another_test) == hal::CONTROL_RESOURCE_BUSY);
+        check(assembling.push_uac(audio) == 0 && assembling.push_uac(another_audio) == hal::CONTROL_RESOURCE_BUSY);
+        check(assembling.push_gimbal(nullptr) == hal::CONTROL_INVALID_ARGUMENT);
+        std::thread foreign([&] {
+            check(assembling.push_camera(camera) == hal::CONTROL_INVALID_STATE);
+            check(assembling.start() == hal::CONTROL_INVALID_STATE);
+            return;
+        });
+        foreign.join();
+        check(assembling.start() == 0);
+        check(assembling.push_camera(camera) == hal::CONTROL_INVALID_STATE);
+        check(assembling.push_tests(tests) == hal::CONTROL_INVALID_STATE);
+        check(assembling.push_uac(audio) == hal::CONTROL_INVALID_STATE);
+        for (auto module : {application_controller::capability::camera, application_controller::capability::tests,
+                            application_controller::capability::gimbal, application_controller::capability::uac}) {
+            check(assembling.revoke(module) == hal::CONTROL_UNSUPPORTED);
+        }
+        check(assembling.query_uac_status().supported); // 预留撤销无副作用。
+    }
+    {
+        audio_endpoint audio;
+        application_controller controller;
+        check(controller.push_camera(camera) == 0 && controller.push_uac(audio) == 0 && controller.start() == 0);
+        application_control& endpoint = controller;
+        check(endpoint.submit(uac_command{}).id == 73 && audio.calls == 1);
+        check(endpoint.query_uac_command_result(73)->completed && endpoint.query_uac_status().supported);
+        check(!endpoint.query_uac_command_result(74));
+        controller.close();
+        check(endpoint.submit(uac_command{}).status == hal::CONTROL_INVALID_STATE && audio.calls == 1);
+        check(endpoint.query_uac_command_result(73)->status == 0); // close不清除已发布结果。
+    }
+    {
+        application_controller controller;
+        check(controller.push_camera(camera) == 0 && controller.start() == 0);
+        check(controller.submit(uac_command{}).status == hal::CONTROL_UNSUPPORTED);
+        check(!controller.query_uac_status().supported && !controller.query_uac_command_result(1));
+    }
     auto hardware = std::make_unique<device>(); auto* observed = hardware.get();
-    application_controller application(camera, &tests, std::move(hardware));
+    application_controller application;
+    check(application.push_camera(camera) == 0 && application.push_tests(tests) == 0 &&
+          application.push_gimbal(std::move(hardware)) == 0 && application.start() == 0);
     application_control& app = application; // 模拟HTTP/HID/IPC，仅使用App协议入口。
     check(observed->initializations == 0);
     check(app.submit(camera_command{}).id == 42 && camera.calls == 1);
@@ -155,13 +228,16 @@ int main()
     check(!app.submit(stop_test_command{9}));
     check(app.submit(command).status != 0 && !app.query_gimbal_status().accepting);
     check(camera.calls == 2); // 关闭App入口不代替主线程清理相机/测试。
-    application_controller unsupported(camera);
+    application_controller unsupported;
+    check(unsupported.push_camera(camera) == 0 && unsupported.start() == 0);
     check(!unsupported.query_test_status() && !unsupported.query_gimbal_status().supported);
     check(unsupported.submit(command).status == hal::CONTROL_UNSUPPORTED);
     {
         camera_endpoint camera; test_endpoint tests;
         auto closing_device = std::make_unique<device>(); auto* observed = closing_device.get();
-        application_controller app(camera, &tests, std::move(closing_device));
+        application_controller app;
+        check(app.push_camera(camera) == 0 && app.push_tests(tests) == 0 &&
+              app.push_gimbal(std::move(closing_device)) == 0 && app.start() == 0);
         gimbal_command initialize; initialize.operation = app_gimbal_operation::initialize;
         const auto initialized = app.submit(initialize); await(app, initialized.id);
         const unsigned previous_stops = observed->stops;

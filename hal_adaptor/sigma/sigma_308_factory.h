@@ -3,7 +3,7 @@
 
 #include "hal/hal_node_factory.h"
 
-namespace bsp_308g { class uvc_runtime; }
+namespace bsp_308g { class uvc_runtime; class uac_runtime; }
 
 namespace hal_adaptor {
 
@@ -17,11 +17,18 @@ public:
 #ifdef SV_HAL_ENABLE_UVC
     std::unique_ptr<hal::uvc_device> create_uvc(hal::node_id id) override;
 #endif
+#ifdef SV_HAL_ENABLE_UAC
+    std::unique_ptr<hal::uac_device> create_uac() override;
+#endif
     sigma_308_factory();
     ~sigma_308_factory() override;
     std::int32_t query_node_support(hal::HW_TYPE type, hal::node_id id) const override;
 
 private:
+#ifdef SV_HAL_ENABLE_UAC
+    std::shared_ptr<bsp_308g::uac_runtime> audio_runtime;
+    bool uac_device_created = false;
+#endif
 #ifdef SV_HAL_ENABLE_UVC
     std::shared_ptr<bsp_308g::uvc_runtime> uvc_runtime;
     bool uvc_device_created = false;

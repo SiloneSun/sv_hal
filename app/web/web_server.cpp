@@ -107,6 +107,16 @@ const char* operation_name(camera_operation operation)
     case camera_operation::release_recording: return "release_recording";
     case camera_operation::retry_reconfiguration: return "retry_reconfiguration";
     case camera_operation::query_recording_capabilities: return "query_recording_capabilities";
+    // 仅补齐App命令的状态名称，不向HTTP命令解析/页面开放这些操作。
+    case camera_operation::start_uvc: return "start_uvc";
+    case camera_operation::stop_uvc: return "stop_uvc";
+    case camera_operation::request_uvc_keyframe: return "request_uvc_keyframe";
+    case camera_operation::start_board_recording: return "start_board_recording";
+    case camera_operation::stop_board_recording: return "stop_board_recording";
+    case camera_operation::query_board_recording: return "query_board_recording";
+    case camera_operation::query_exposure: return "query_exposure";
+    case camera_operation::set_auto_exposure: return "set_auto_exposure";
+    case camera_operation::set_exposure_time: return "set_exposure_time";
     }
     return "unknown";
 }

@@ -26,6 +26,7 @@ message(STATUS "HAL platform: ${HAL_PLATFORM}")
 option(SV_HAL_ENABLE_WEB "Enable optional browser camera control" OFF)
 option(SV_HAL_ENABLE_HID "Enable optional SNH/1 USB HID control" OFF)
 option(SV_HAL_ENABLE_UVC "Enable optional UVC video service" OFF)
+option(SV_HAL_ENABLE_UAC "Enable optional USB microphone service" OFF)
 
 set(HAL_SOURCE_FILES)
 set(HAL_HEADER_FILES)
@@ -53,6 +54,7 @@ foreach(module IN LISTS HAL_MODULE_DIRS)
     list(FILTER module_headers EXCLUDE REGEX "/app/web/")
     list(FILTER module_sources EXCLUDE REGEX "/app/uvc/")
     list(FILTER module_sources EXCLUDE REGEX "/sigma/uvc/")
+    list(FILTER module_sources EXCLUDE REGEX "/sigma/audio/")
     list(FILTER module_headers EXCLUDE REGEX "/app/uvc/")
     list(FILTER module_sources EXCLUDE REGEX "/app/hid/")
     list(FILTER module_headers EXCLUDE REGEX "/app/hid/")
@@ -117,7 +119,7 @@ if(SV_HAL_ENABLE_UVC)
     if(NOT HAL_PLATFORM STREQUAL "sigma_308")
         message(FATAL_ERROR "UVC backend requires sigma_308")
     endif()
-    target_sources(hal_demo PRIVATE app/uvc/uvc_service.cpp app/uvc/uvc_controls.cpp
+    target_sources(hal_demo PRIVATE app/uvc/uvc_protocol_adapter.cpp app/uvc/uvc_controls.cpp
         hal_adaptor/sigma/uvc/sigma_308_uvc.cpp
         bsp/308g/uvc/runtime.cpp bsp/308g/uvc/stream_sink.cpp bsp/308g/uvc/frame_queue.cpp
         bsp/308g/uvc/sdk/ss_uvc.c)
@@ -125,8 +127,48 @@ if(SV_HAL_ENABLE_UVC)
     target_link_libraries(hal_demo PRIVATE m)
 endif()
 
+if(SV_HAL_ENABLE_UAC)
+    if(NOT HAL_PLATFORM STREQUAL "sigma_308")
+        message(FATAL_ERROR "SV_HAL_ENABLE_UAC requires HAL_PLATFORM=sigma_308")
+    endif()
+    get_filename_component(UAC_SDK "${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/ss_uac" ABSOLUTE)
+    target_sources(hal_demo PRIVATE hal_adaptor/sigma/audio/sigma_308_audio.cpp
+        bsp/308g/audio/mic_capture.cpp bsp/308g/audio/uac_runtime.cpp
+        bsp/308g/audio/alsa_pcm.c bsp/308g/audio/alsa_mixer.c bsp/308g/audio/alsa_limits.c
+        bsp/308g/recording/av_recorder.cpp bsp/308g/recording/mp4_muxer.cpp)
+    target_include_directories(hal_demo PRIVATE "${UAC_SDK}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../libraries/sv/3rd/3rdparty/libfaac/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../libraries/sv/svel/sv_element/third_party/libmov/include")
+    target_compile_definitions(hal_demo PRIVATE SV_HAL_ENABLE_UAC=1 _DEFAULT_SOURCE)
+    target_link_directories(hal_demo PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../libraries/sv/3rd/3rdparty/libfaac/arm32"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../libraries/sv/3rd/3rdparty/libmov/arm32")
+    target_link_libraries(hal_demo PRIVATE mi_ai faac mov)
+endif()
+
 include(CTest)
 if(BUILD_TESTING AND HAL_PLATFORM STREQUAL "test")
+    add_executable(av_recording_runtime_test tests/av_recording_runtime_test.cpp bsp/308g/recording/av_recorder.cpp)
+    target_include_directories(av_recording_runtime_test BEFORE PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/av_recording_stubs" "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(av_recording_runtime_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME av_recording_runtime COMMAND av_recording_runtime_test)
+    set_tests_properties(av_recording_runtime PROPERTIES TIMEOUT 10)
+    add_executable(av_recording_pipeline_test tests/av_recording_pipeline_test.cpp
+        hal/hal_pipeline_av_recording.cpp hal/hal_node_factory.cpp hal/hal_base_node.cpp
+        hal/hal_node_identity.cpp hal/hal_pipeline.cpp hal/hal_pipeline_resources.cpp hal/hal_pipeline_reconfiguration.cpp)
+    target_include_directories(av_recording_pipeline_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(av_recording_pipeline_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME av_recording_pipeline COMMAND av_recording_pipeline_test)
+    add_executable(uac_service_test tests/uac_service_test.cpp app/audio/uac_service.cpp
+        hal/hal_pipeline_audio.cpp hal/hal_node_factory.cpp hal/hal_base_node.cpp
+        hal/hal_node_identity.cpp hal/hal_pipeline.cpp hal/hal_pipeline_resources.cpp
+        hal/hal_pipeline_reconfiguration.cpp)
+    target_include_directories(uac_service_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(uac_service_test PRIVATE Threads::Threads sv_hal_logging)
+    add_test(NAME uac_service COMMAND uac_service_test)
+    set_tests_properties(uac_service PROPERTIES TIMEOUT 10)
+
     add_executable(logging_test tests/logging_test.cpp)
     target_include_directories(logging_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(logging_test PRIVATE sv_hal_logging Threads::Threads)
@@ -188,12 +230,12 @@ if(BUILD_TESTING)
     add_executable(preview_layout_test tests/preview_layout_test.cpp bsp/308g/preview_layout.cpp)
     target_include_directories(preview_layout_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME preview_layout COMMAND preview_layout_test)
-    add_executable(uvc_service_test tests/uvc_service_test.cpp app/uvc/uvc_service.cpp app/uvc/uvc_controls.cpp)
+    add_executable(uvc_service_test tests/uvc_service_test.cpp app/uvc/uvc_protocol_adapter.cpp app/uvc/uvc_controls.cpp)
     target_include_directories(uvc_service_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(uvc_service_test PRIVATE Threads::Threads sv_hal_logging)
     add_test(NAME uvc_service COMMAND uvc_service_test)
     add_executable(uvc_controls_test tests/uvc_controls_test.cpp
-        app/uvc/uvc_service.cpp app/uvc/uvc_controls.cpp)
+        app/uvc/uvc_protocol_adapter.cpp app/uvc/uvc_controls.cpp)
     target_include_directories(uvc_controls_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(uvc_controls_test PRIVATE Threads::Threads sv_hal_logging)
     add_test(NAME uvc_controls COMMAND uvc_controls_test)
@@ -276,12 +318,18 @@ if(BUILD_TESTING)
     add_executable(camera_controller_test
         tests/camera_controller_test.cpp
         app/control/camera_controller.cpp
-        app/camera/camera.cpp
-        app/camera/camera_uvc.cpp
+        app/camera/camera_service.cpp
+        app/video/uvc_stream_session.cpp
+        app/video/uvc_service.cpp
+        app/video/video_coordinator.cpp app/recording/board_recording_service.cpp hal/hal_pipeline_av_recording.cpp
         app/camera/recording_selection.cpp
         hal/hal_node_factory.cpp
         hal/hal_base_node.cpp
         hal/hal_pipeline.cpp
+        hal/hal_pipeline_preview.cpp
+        hal/hal_pipeline_recording.cpp
+        hal/hal_pipeline_uvc.cpp
+        hal/hal_pipeline_video_reconfiguration.cpp
         hal/hal_pipeline_reconfiguration.cpp
         hal/hal_node_identity.cpp
         hal/hal_pipeline_resources.cpp
@@ -349,12 +397,18 @@ if(BUILD_TESTING)
     add_executable(camera_lifecycle_test
         tests/camera_lifecycle_test.cpp
         app/control/camera_controller.cpp
-        app/camera/camera.cpp
-        app/camera/camera_uvc.cpp
+        app/camera/camera_service.cpp
+        app/video/uvc_stream_session.cpp
+        app/video/uvc_service.cpp
+        app/video/video_coordinator.cpp app/recording/board_recording_service.cpp hal/hal_pipeline_av_recording.cpp
         app/camera/recording_selection.cpp
         hal/hal_node_factory.cpp
         hal/hal_base_node.cpp
         hal/hal_pipeline.cpp
+        hal/hal_pipeline_preview.cpp
+        hal/hal_pipeline_recording.cpp
+        hal/hal_pipeline_uvc.cpp
+        hal/hal_pipeline_video_reconfiguration.cpp
         hal/hal_pipeline_reconfiguration.cpp
         hal/hal_node_identity.cpp
         hal/hal_pipeline_resources.cpp

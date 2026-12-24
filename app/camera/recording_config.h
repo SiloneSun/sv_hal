@@ -3,6 +3,7 @@
 
 #include "hal/hal_venc.h"
 #include "hal/hal_sensor.h"
+#include "hal/hal_video_selection.h"
 #include <vector>
 
 namespace sx_app {
@@ -19,23 +20,10 @@ struct recording_config {
     };
 };
 
-enum class recording_size_selection { automatic_maximum, explicit_size };
-enum class recording_bitrate_selection { recommended, explicit_bitrate };
-
-// 用户意图，与 recording_config 的具体执行参数分开。
-// 本请求由规格选择函数解析，不能直接传给旧 prepareRecording 接口。
-struct recording_request {
-    recording_size_selection size_selection = recording_size_selection::automatic_maximum;
-    recording_bitrate_selection bitrate_selection = recording_bitrate_selection::recommended;
-    hal::venc_config encoder{
-        hal::video_codec::H264,
-        0, 0, // 自动最大时忽略；指定尺寸时必须匹配筛选后的候选项。
-        30, 1,
-        hal::rate_control_mode::CBR,
-        0, // bit/s；推荐模式取表内值，显式模式必须提供非零值。
-        30
-    };
-};
+// 保留App公开名称与数据布局；通用编码选择契约由HAL定义。
+using recording_size_selection = hal::video_size_selection;
+using recording_bitrate_selection = hal::video_bitrate_selection;
+using recording_request = hal::video_encode_request;
 
 // 能力查询只指定编码与帧率，不以用户草稿尺寸缩小列表。
 struct recording_capability_query {

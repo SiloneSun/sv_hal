@@ -20,3 +20,6 @@ Makefile
 *.exe
 # SDK ARM dependency files
 *.user.arm.d
+
+# Local SDK feature-switch dependency stamp (not source)
+.hal_build_config.*

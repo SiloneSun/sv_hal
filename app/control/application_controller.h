@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <condition_variable>
+#include <thread>
 namespace sx_app {
 class gimbal_controller;
 
@@ -23,18 +24,31 @@ class gimbal_controller;
 // 所有权：借用相机/测试控制器，私有拥有云台控制器；不向上提供设备获取接口。
 class application_controller final : public application_control {
 public:
-    // 调用者：main等App组装入口；Web通过application_control使用本对象，不创建它。
-    // camera：必需，借用引用；其寿命必须覆盖本对象，不在此构造或析构相机。
-    // tests：可选，借用指针；为空表示没有测试服务，其寿命也必须覆盖本对象。
-    // gimbal：可选，将HAL设备所有权移交给内部gimbal_controller；为空表示不支持云台。
-    // timing：云台输入更新/有效期配置，默认100ms/500ms，由内部控制器检查合法性。
-    // 向下创建gimbal_controller及其工作线程；不打开串口、不自动开启电机。
-    explicit application_controller(camera_control& camera, test_control* tests = nullptr,
-        std::unique_ptr<hal::gimbal_hal> gimbal = nullptr, gimbal_timing timing = {});
-
-    // 调用close后销毁内部云台对象。调用者须先结束外部访问，不能与析构并发调用。
-    // 不代替main停止测试、关闭camera_controller或释放camera资源。
+    // App内部初始化顺序：无参数构造→逐项push已支持能力→start→启动协议前端。
+    // 构造不创建云台线程、不访问硬件；未接入的能力查询/提交明确不可用。
+    application_controller();
     ~application_controller() override;
+
+    // 仅构造线程在start之前调用；借用对象寿命覆盖本controller及所有协议访问。
+    // 同一借用入口重复接入幂等；不同入口不得覆盖已接入模块，返回RESOURCE_BUSY。
+    // start之后或close之后拒绝push，不提供运行期替换或动态接入。
+    int push_camera(camera_control& camera);
+    int push_tests(test_control& tests);
+    int push_uac(uac_control& audio);
+    // 保留原所有权：HAL设备移交内部gimbal_controller；不打开串口/使能电机。
+    // null设备返回INVALID_ARGUMENT；未提供设备时直接不调用本接口。
+    // device按值转移所有权，接入失败也会销毁本次传入设备，不覆盖旧设备。
+    // 配置错误/线程创建异常沿原构造路径抛出，已接入的其他模块保持。
+    int push_gimbal(std::unique_ptr<hal::gimbal_hal> device, gimbal_timing timing = {});
+    // 冻结初始能力集合并开放提交；允许部分能力或空集合，重复start幂等。
+    // close后不可重启；调用者必须先完成push再启动协议线程。
+    int start();
+
+    enum class capability { camera, tests, gimbal, uac };
+    // 仅预留App内部管理接口，未开放到application_control/Web/USB协议。
+    // 当前总是返回UNSUPPORTED且无副作用，不表示完成撤销，不检查/停止业务。
+    // 后续实现须保留：运行/排队/执行/清理/独占时返回忙，prepared可撤销。
+    int revoke(capability module);
 
     // 向上：Web等协议入口提交预览/录像/能力查询等相机命令。
     // 向下：camera.submit(command)，当前由camera_controller保存命令并入队，
@@ -42,6 +56,12 @@ public:
     // 返回submission：accepted/id只说明接收成功；执行结果用query_camera_command_result(id)查询。
     // App关闭后返回closed；其他拒绝原因（忙、队列满等）沿用相机控制器结果。
     submission submit(const camera_command& command) override;
+
+    // 可选音频入口：协议/USB线程仅入队，main的uac_service::tick实际启停pipeline。
+    // audio由App组装时借用，寿命覆盖本对象；本类不承担PCM搬运或USB线程收尾。
+    uac_submission submit(const uac_command& command) override;
+    std::optional<uac_result> query_uac_command_result(std::uint64_t id) const override;
+    uac_snapshot query_uac_status() const override;
 
     // 向上：协议入口请求启动生命周期/Monkey等测试，command.config指定参数。
     // 向下：tests->start_test(config)检查条件、建立任务；main的tests.tick后续推进。
@@ -101,7 +121,7 @@ private:
     class submission_guard;
 
     // 仅供submission_guard调用：短暂持mutex检查accepting并增加在途提交计数。
-    // false表示关闭已开始；成功后立即释放锁，不持锁调用下游业务模块。
+    // false表示尚未start或关闭已开始；成功后立即释放锁，不持锁调用下游业务模块。
     bool beginSubmission();
 
     // 仅供submission_guard析构调用：归还一次提交计数；最后一个结束时唤醒close。
@@ -155,15 +175,31 @@ private:
     // 非零旧凭据也返回OK，表示归还通知已处理，不表示机械已停止。
     gimbal_command_reply relinquishGimbal(std::uint64_t token);
 
+    template<class T> int push_borrowed(T*& target, T& value);
+    struct control_entries {
+        camera_control* camera;
+        test_control* tests;
+        uac_control* audio;
+        gimbal_controller* gimbal;
+    };
+    // 查询也在锁内获取入口快照，不与初始化写入指针产生数据竞争。
+    // 模块不撤销/替换，对象寿命由App保证，锁外可安全调用。
+    control_entries entries() const;
+
+    // 借用音频入口；init逐项接入，运行期撤销/重接仍待后续设计。
+    uac_control* audio = nullptr;
     // 借用相机调度接口，实际对象由main持有；本类不调用其close/析构或硬件清理。
-    camera_control& camera;
+    camera_control* camera = nullptr;
     // 借用可选测试接口；主循环负责tick及退出时的测试清理。
-    test_control* tests;
+    test_control* tests = nullptr;
     // 独占拥有App内部云台业务对象；该对象再拥有HAL设备和串口工作线程。
     std::unique_ptr<gimbal_controller> gimbal;
-    // 只保护以下接收开关和计数，不跨下游业务调用持锁，避免慢测试拖住摇杆请求。
+    // 保护能力接入、入口快照和接收计数；不跨下游业务调用持锁。
     mutable std::mutex mutex;
-    bool accepting{true}; // close开始后置false，拒绝所有新的submit。
+    const std::thread::id init_thread;
+    bool frozen{false}; // start后集合固定；撤销预留接口目前不会改变它。
+    bool closed{false}; // close后禁止重新start/push。
+    bool accepting{false}; // close开始后置false，拒绝所有新的submit。
     std::size_t in_flight{0}; // 已接收但尚未从submit返回的调用数，不是硬件排队数。
     std::condition_variable submissions_finished; // 最后一次在途提交结束时唤醒close。
 };

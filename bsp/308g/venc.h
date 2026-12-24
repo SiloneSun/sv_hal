@@ -2,6 +2,7 @@
 #define BSP_308G_VENC_H
 
 #include "sv_venc.h"
+#include "recording/encoded_consumer.h"
 
 namespace bsp_308g {
 
@@ -22,6 +23,8 @@ public:
     virtual bool start_capture() = 0;
     virtual bool stop_capture() = 0;
     virtual bool release_channel() = 0;
+    virtual bool attach(encoded_consumer*) = 0;
+    virtual bool detach(encoded_consumer*) = 0;
 };
 
 std::shared_ptr<sv::sv_venc> create_venc(const venc_settings& settings);

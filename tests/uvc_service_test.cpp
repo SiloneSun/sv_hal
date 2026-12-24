@@ -1,4 +1,4 @@
-#include "app/uvc/uvc_service.h"
+#include "app/uvc/uvc_protocol_adapter.h"
 #include <atomic>
 #include <cstdlib>
 #include <thread>
@@ -48,7 +48,7 @@ int main()
     fake_app app;
     auto backend = std::make_unique<fake_device>();
     auto* usb = backend.get();
-    sx_app::uvc_service service(app, std::move(backend));
+    sx_app::uvc_protocol_adapter service(app, std::move(backend));
     check(service.releaseUvc() == 0 && usb->releases == 0);
     check(service.prepareUvc() == 0 && service.preparation_status() == hal::CONTROL_WOULD_BLOCK);
     check(service.prepareUvc() == 0 && usb->preparations == 1); // 重复prepare不重复注册。
@@ -100,7 +100,7 @@ int main()
     slow.delay = true;
     auto delayed_backend = std::make_unique<fake_device>();
     auto* delayed_usb = delayed_backend.get();
-    sx_app::uvc_service delayed(slow, std::move(delayed_backend));
+    sx_app::uvc_protocol_adapter delayed(slow, std::move(delayed_backend));
     check(delayed.prepareUvc() == 0);
     delayed_usb->preparation = hal::CONTROL_OK;
     std::atomic<bool> returned{false};

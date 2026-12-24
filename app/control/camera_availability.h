@@ -25,6 +25,12 @@ inline availability_reason camera_operation_reason(const camera_status& state, c
     const auto cleanup = state.preview_cleanup_required ? availability_reason::preview_cleanup_required :
         state.recording_cleanup_required ? availability_reason::recording_cleanup_required : availability_reason::ready;
     switch (operation) {
+    case camera_operation::start_board_recording:
+        return state.board_recording_supported && state.uvc_running && !state.board_recording.active
+            ? availability_reason::ready : availability_reason::not_running;
+    case camera_operation::stop_board_recording:
+    case camera_operation::query_board_recording:
+        return state.board_recording_supported ? availability_reason::ready : availability_reason::state_unavailable;
     case camera_operation::request_uvc_keyframe:
         return state.uvc_running ? availability_reason::ready : availability_reason::not_running;
     case camera_operation::start_uvc:

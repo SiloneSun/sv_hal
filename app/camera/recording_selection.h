@@ -7,17 +7,9 @@
 
 namespace sx_app {
 
-enum class recording_direction { landscape, portrait };
-
-// 无资源操作的请求格式校验，供公共源调整前使用；方向校验仍需实际屏幕状态。
+using recording_direction = hal::video_direction;
+using recording_selection_context = hal::video_selection_context;
 std::int32_t validate_recording_request(const recording_request& request);
-
-struct recording_selection_context {
-    recording_direction direction = recording_direction::landscape;
-    // 调用方提供当前或待采用模式的实际输出规格，不能使用 ROI。
-    hal::sensor_mode sensor;
-    hal::scl_output_capabilities scl_capabilities;
-};
 
 // 纯计算，不创建/修改节点、不切换模式、不读屏幕、不占用硬件。
 // 严格保持 Sensor 输出比例，不自动裁切、交换宽高或上采样；帧率按有理数比较。
