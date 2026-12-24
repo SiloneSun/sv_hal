@@ -97,6 +97,7 @@ std::int8_t sigma_308_venc::deinit()
 {
     if (m_active) { return hal::CONTROL_INVALID_STATE; }
     if (!m_bsp) { return hal::CONTROL_OK; }
+    if (m_encoded_consumer) { return hal::CONTROL_INVALID_STATE; }
     if (m_bsp->get_inport(0)->is_connected() || m_bsp->get_outport(0)->is_connected()) {
         return hal::CONTROL_INVALID_STATE;
     }
@@ -152,6 +153,15 @@ std::int32_t sigma_308_venc::get_input_media_info(std::uint32_t port, hal::media
 std::int8_t sigma_308_venc::connect_next(hal::node& next, std::uint32_t out, std::uint32_t in)
 {
     if (out != 0) { return hal::CONTROL_INVALID_ARGUMENT; }
+    if (auto* consumer = dynamic_cast<bsp_308g::encoded_consumer*>(&next)) {
+        auto* runtime = m_bsp ? dynamic_cast<bsp_308g::venc_runtime*>(m_bsp.get()) : nullptr;
+        if (in != 0 || !runtime || (m_encoded_consumer && m_encoded_consumer != &next)) {
+            return hal::CONTROL_INVALID_STATE;
+        }
+        if (!runtime->attach(consumer)) { return hal::CONTROL_RESOURCE_BUSY; }
+        m_encoded_consumer = &next;
+        return hal::CONTROL_OK;
+    }
     if (!m_bsp || m_active || !m_bsp->get_inport(0)->is_connected()) {
         return hal::CONTROL_INVALID_STATE;
     }
@@ -168,6 +178,13 @@ std::int8_t sigma_308_venc::connect_next(hal::node& next, std::uint32_t out, std
 std::int8_t sigma_308_venc::disconnect_next(hal::node& next, std::uint32_t out, std::uint32_t in)
 {
     if (out != 0) { return hal::CONTROL_INVALID_ARGUMENT; }
+    if (auto* consumer = dynamic_cast<bsp_308g::encoded_consumer*>(&next)) {
+        auto* runtime = m_bsp ? dynamic_cast<bsp_308g::venc_runtime*>(m_bsp.get()) : nullptr;
+        if (in != 0 || !runtime || m_encoded_consumer != &next) { return hal::CONTROL_INVALID_STATE; }
+        if (!runtime->detach(consumer)) { return hal::CONTROL_INVALID_STATE; }
+        m_encoded_consumer = nullptr;
+        return hal::CONTROL_OK;
+    }
     if (!m_bsp || m_active) { return hal::CONTROL_INVALID_STATE; }
     const auto* endpoint = dynamic_cast<const sigma_308_endpoint*>(&next);
     bsp_308g::input_endpoint target;

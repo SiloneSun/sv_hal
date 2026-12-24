@@ -2,19 +2,20 @@
 #define SX_APP_CAMERA_CONTROLLER_H
 
 #include "camera_control.h"
-#include "app/camera/camera.h"
+#include "app/camera/camera_service.h"
+#include "app/video/video_coordinator.h"
 #include "hal/hal_orientation_test.h"
 #include <array>
 #include <mutex>
 #include <thread>
 
 namespace sx_app {
-// 构造线程即相机控制线程。调用方保证camera寿命覆盖controller；
+// 构造线程即媒体控制线程。App保证两个service及coordinator寿命覆盖controller；
 // 创建后camera控制和状态查询只在该线程执行，不与外部直接控制混用。
-// controller不创建线程、不拥有camera，不调用stop/deinit。
+// controller不拥有业务对象，不建线程；App协调模块负责跨业务收尾。
 class camera_controller final : public camera_control_session {
 public:
-    explicit camera_controller(camera& device, hal::orientation_test_control* orientation = nullptr);
+    explicit camera_controller(video_coordinator& coordinator, hal::orientation_test_control* orientation = nullptr);
     ~camera_controller() override;
     camera_controller(const camera_controller&) = delete;
     camera_controller& operator=(const camera_controller&) = delete;
@@ -41,7 +42,8 @@ private:
     void publish_state();
     int release_test_orientation();
     int apply_test_rotation(hal::display_rotation rotation);
-    camera& m_camera;
+    camera_service& m_camera;
+    video_coordinator& m_video;
     hal::orientation_test_control* m_orientation;
     std::optional<hal::display_rotation> m_test_rotation;
     const std::thread::id m_owner;

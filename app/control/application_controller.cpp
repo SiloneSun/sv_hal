@@ -34,14 +34,63 @@ bool application_controller::isAccepting() const
 {
     std::lock_guard<std::mutex> lock(mutex); return accepting;
 }
-application_controller::application_controller(camera_control& camera, test_control* tests,
-    std::unique_ptr<hal::gimbal_hal> device, gimbal_timing timing)
-    : camera(camera), tests(tests), gimbal(std::make_unique<gimbal_controller>(std::move(device), timing)) {}
+application_controller::application_controller() : init_thread(std::this_thread::get_id()) {}
 application_controller::~application_controller() { close(); }
+template<class T> int application_controller::push_borrowed(T*& target, T& value)
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    if (std::this_thread::get_id() != init_thread || frozen || closed) { return hal::CONTROL_INVALID_STATE; }
+    if (target && target != &value) { return hal::CONTROL_RESOURCE_BUSY; }
+    target = &value; return hal::CONTROL_OK;
+}
+int application_controller::push_camera(camera_control& value) { return push_borrowed(camera, value); }
+int application_controller::push_tests(test_control& value) { return push_borrowed(tests, value); }
+int application_controller::push_uac(uac_control& value) { return push_borrowed(audio, value); }
+int application_controller::push_gimbal(std::unique_ptr<hal::gimbal_hal> device, gimbal_timing timing)
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (std::this_thread::get_id() != init_thread || frozen || closed) { return hal::CONTROL_INVALID_STATE; }
+        if (gimbal) { return hal::CONTROL_RESOURCE_BUSY; }
+        if (!device) { return hal::CONTROL_INVALID_ARGUMENT; }
+    }
+    // capabilities查询和线程创建可能调用外部代码，不能持App锁；失败临时对象也锁外析构。
+    auto created = std::make_unique<gimbal_controller>(std::move(device), timing);
+    std::lock_guard<std::mutex> lock(mutex);
+    if (closed || frozen) { return hal::CONTROL_INVALID_STATE; }
+    gimbal = std::move(created); return hal::CONTROL_OK;
+}
+int application_controller::start()
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    if (std::this_thread::get_id() != init_thread || closed) { return hal::CONTROL_INVALID_STATE; }
+    frozen = true; accepting = true; return hal::CONTROL_OK;
+}
+int application_controller::revoke(capability)
+{ return hal::CONTROL_UNSUPPORTED; }
+application_controller::control_entries application_controller::entries() const
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    return {camera, tests, audio, gimbal.get()};
+}
 submission application_controller::submit(const camera_command& command)
 {
     const submission_guard admitted(*this);
-    return admitted ? camera.submit(command) : submission{submission_status::closed, 0};
+    return admitted && camera ? camera->submit(command) : submission{submission_status::closed, 0};
+}
+uac_submission application_controller::submit(const uac_command& command)
+{
+    const submission_guard admitted(*this);
+    if (!admitted) { return {hal::CONTROL_INVALID_STATE, 0}; }
+    return audio ? audio->submit(command) : uac_submission{};
+}
+std::optional<uac_result> application_controller::query_uac_command_result(std::uint64_t id) const
+{ const auto endpoint = entries().audio; return endpoint ? endpoint->query(id) : std::optional<uac_result>{}; }
+uac_snapshot application_controller::query_uac_status() const
+{
+    const auto endpoint = entries().audio;
+    auto value = endpoint ? endpoint->snapshot() : uac_snapshot{};
+    value.accepting = isAccepting() && value.accepting; return value;
 }
 test_submission application_controller::submit(const start_test_command& command)
 {
@@ -57,7 +106,7 @@ gimbal_command_reply application_controller::submit(const gimbal_command& comman
 {
     const submission_guard admitted(*this);
     if (!admitted) { return {hal::CONTROL_INVALID_STATE, 0, 0}; }
-    if (!gimbal->snapshot().supported) { return {hal::CONTROL_UNSUPPORTED, 0, 0}; }
+    if (!gimbal || !gimbal->snapshot().supported) { return {hal::CONTROL_UNSUPPORTED, 0, 0}; }
     // App负责业务分发，HTTP路由不能取得云台对象或调用它的方法。
     switch (command.operation) {
     case app_gimbal_operation::initialize: return initializeGimbal();
@@ -104,25 +153,40 @@ gimbal_command_reply application_controller::relinquishGimbal(std::uint64_t toke
     gimbal->relinquish(token); return {hal::CONTROL_OK, 0, 0};
 }
 std::optional<camera_result> application_controller::query_camera_command_result(std::uint64_t id) const
-{ return camera.query(id); }
+{ const auto endpoint = entries().camera; return endpoint ? endpoint->query(id) : std::optional<camera_result>{}; }
 camera_control_snapshot application_controller::query_camera_status() const
 {
     const bool active = isAccepting();
-    auto value = camera.query_status(); value.accepting = active && value.accepting; return value;
+    const auto endpoint = entries().camera;
+    camera_control_snapshot value;
+    if (!endpoint) {
+        value.accepting = false; value.state_query_status = hal::CONTROL_UNSUPPORTED;
+        for (std::size_t i = 0; i < kCameraOperations.size(); ++i) { value.operations[i].operation = kCameraOperations[i]; }
+        return value;
+    }
+    value = endpoint->query_status(); value.accepting = active && value.accepting; return value;
 }
 std::optional<test_snapshot> application_controller::query_test_status() const
 {
-    return tests ? std::optional<test_snapshot>{tests->test_status()} : std::nullopt;
+    const auto endpoint = entries().tests;
+    return endpoint ? std::optional<test_snapshot>{endpoint->test_status()} : std::nullopt;
 }
-gimbal_snapshot application_controller::query_gimbal_status() const { return gimbal->snapshot(); }
+gimbal_snapshot application_controller::query_gimbal_status() const
+{
+    const auto endpoint = entries().gimbal;
+    auto value = endpoint ? endpoint->snapshot() : gimbal_snapshot{};
+    value.accepting = isAccepting() && value.accepting; return value;
+}
 void application_controller::close()
 {
+    gimbal_controller* endpoint;
     {
-        std::lock_guard<std::mutex> lock(mutex); accepting = false;
+        std::lock_guard<std::mutex> lock(mutex); accepting = false; closed = true;
+        endpoint = gimbal.get();
     }
     // 先停止云台线程，不让其他已接收业务的慢文件操作延迟本次停速。
     // 不持App锁等待；先前接收的请求可以完成，关闭开始后拒绝新提交。
-    gimbal->close();
+    if (endpoint) { endpoint->close(); }
     std::unique_lock<std::mutex> lock(mutex);
     submissions_finished.wait(lock, [this] { return in_flight == 0; });
     return;

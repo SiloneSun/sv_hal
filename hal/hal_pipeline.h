@@ -1,8 +1,13 @@
 #ifndef HAL_PIPELINE_H
 #define HAL_PIPELINE_H
 #include "hal_base_node.h"
+#include "hal_audio.h"
 #include "hal_pipeline_backend.h"
 #include "hal_node_identity.h"
+#include "hal_pipeline_preview.h"
+#include "hal_pipeline_recording.h"
+#include "hal_pipeline_uvc.h"
+#include "hal_pipeline_video_reconfiguration.h"
 #include <atomic>
 #include <cstddef>
 #include <functional>
@@ -13,6 +18,7 @@
 #include <thread>
 #include <vector>
 namespace hal {
+class node_factory;
 // 控制操作互斥，冲突/重入返回 WOULD_BLOCK；查询保护内部状态。
 // 不转发数据，不管理图像缓冲。对象销毁前调用方仍须结束所有并发访问。
 class pipeline {
@@ -25,6 +31,7 @@ public:
     pipeline& operator=(const pipeline&) = delete;
     std::int8_t init(); // 负责 pipeline 自身的资源申请、初始化
     std::int8_t deinit(); // 负责 pipeline 自身的资源释放、反初始化
+    bool is_initialized() const; // 仅查询App管理的初始化状态，不代替准备/运行检查。
     std::int8_t start();
     std::int8_t stop();
     std::int8_t pause();
@@ -90,6 +97,23 @@ public:
     };
     std::int8_t prepare_feature(std::string feature,
                                const std::function<std::int8_t(resource_request&)>& prepare);
+    // 预览需求由pipeline侧解析/组织；factory仅负责创建具体实现，不被pipeline拥有。
+    // resolve不申请feature，service随后按source()完成原有业务许可/配置协调。
+    int resolve_preview(node_factory& factory, const preview_request& request, preview_preparation& output);
+    // 消费同一pipeline/线程的上下文；实际通过preview feature准备，不自动start。
+    // 成功替换result；失败保留result及原有feature清理/重试语义。
+    int prepare_preview(preview_preparation&& preparation, preview_result& result);
+    // 与预览一致：先解析并由App协调旧业务，再消费同图/同线程的一次性上下文。
+    int resolve_recording(node_factory& factory, const recording_pipeline_request& request, recording_preparation& output);
+    int prepare_recording(recording_preparation&& preparation, recording_pipeline_result& result);
+    // 主机选定规格后才调用；不注册USB回调、不替代uvc_device::prepare。
+    // resolve先完成能力预检，App协调预热/预览后再prepare；只准备媒体feature，不自动start。
+    int resolve_uvc_stream(node_factory& factory, const uvc_stream_config& config, uvc_stream_preparation& output);
+    int prepare_uvc_stream(uvc_stream_preparation&& preparation, uvc_stream_pipeline_result& result);
+    // 音频需求由pipeline组织公共采集源→USB sink；不自动start，不注册USB。
+    int prepare_uac(node_factory& factory, const audio_config& config);
+    // 共享当前运行的UVC完整编码规格，不配置或重启已有视频节点。
+    int prepare_av_recording(node_factory&, const std::string& path, const audio_config&);
     // 已准备和回退未完成的功能均可释放；失败保留申请记录，允许重试。
     std::int8_t release_feature(std::string feature);
     std::int8_t start_feature(std::string feature);
@@ -135,6 +159,8 @@ public:
     // connect 返回错误须不保留本次连接；抛异常时状态不明，保留记录供拆除。
     // disconnect 失败不解释为“已经断开”，仍保留错误以供重试。
     std::int8_t reconfigure_features(reconfiguration_plan plan);
+    // App声明视频业务配置；查询、生成计划及执行保持同一次控制权。
+    video_reconfiguration_result reconfigure_video(const video_reconfiguration_request& request);
     std::int8_t retry_reconfiguration();
     std::int8_t reconfiguration_status() const;
     std::size_t node_running_count(const std::string& name) const;
@@ -158,6 +184,7 @@ public:
 private:
     struct reconfiguration_state;
     std::int8_t validate_reconfiguration(reconfiguration_state& state);
+    std::int8_t reconfigure_features_inner(std::unique_ptr<reconfiguration_state>& state);
     std::int8_t stop_reconfiguration_nodes();
     std::int8_t set_reconfiguration_bindings(bool connected, bool restoring = false);
     std::int8_t configure_input_ready_node(node& value, bool restoring);
@@ -194,6 +221,8 @@ private:
     private:
         pipeline& m_owner;
     };
+    std::int8_t prepare_feature_inner(std::string feature,
+        const std::function<std::int8_t(resource_request&)>& prepare);
     std::int8_t stop_inner();
     std::int8_t add_node_inner(std::string name, std::shared_ptr<node> value, bool reserved = false);
     std::int8_t connect_inner(hal_node_port_out* out, hal_node_port_in* in,

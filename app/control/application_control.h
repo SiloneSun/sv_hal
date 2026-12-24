@@ -1,6 +1,7 @@
 #ifndef SX_APP_APPLICATION_CONTROL_H
 #define SX_APP_APPLICATION_CONTROL_H
 #include "camera_control.h"
+#include "app/audio/uac_control.h"
 #include "app/testing/test_control.h"
 #include "app/gimbal/gimbal_types.h"
 namespace sx_app {
@@ -24,6 +25,9 @@ struct gimbal_command_reply {
 class application_control {
 public:
     virtual ~application_control() = default;
+    virtual uac_submission submit(const uac_command&) { return {}; }
+    virtual std::optional<uac_result> query_uac_command_result(std::uint64_t) const { return {}; }
+    virtual uac_snapshot query_uac_status() const { return {}; }
     virtual submission submit(const camera_command& command) = 0;
     virtual test_submission submit(const start_test_command& command) = 0;
     virtual bool submit(const stop_test_command& command) = 0;

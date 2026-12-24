@@ -8,6 +8,9 @@ namespace {
 bool valid_operation(camera_operation operation)
 {
     switch (operation) {
+    case camera_operation::start_board_recording:
+    case camera_operation::stop_board_recording:
+    case camera_operation::query_board_recording:
     case camera_operation::query_exposure:
     case camera_operation::set_auto_exposure:
     case camera_operation::set_exposure_time:
@@ -32,8 +35,8 @@ bool valid_operation(camera_operation operation)
 }
 }
 
-camera_controller::camera_controller(camera& device, hal::orientation_test_control* orientation)
-    : m_camera(device), m_orientation(orientation), m_owner(std::this_thread::get_id())
+camera_controller::camera_controller(video_coordinator& coordinator, hal::orientation_test_control* orientation)
+    : m_camera(coordinator.cameraService()), m_video(coordinator), m_orientation(orientation), m_owner(std::this_thread::get_id())
 {
     publish_state();
 }
@@ -143,7 +146,7 @@ camera_control_snapshot camera_controller::query_status() const
 
 int camera_controller::release_test_orientation()
 {
-    const auto state = m_camera.getStatus();
+    const auto state = m_video.getStatus();
     if (state.uvc_resources_present || state.uvc_restore_pending || state.recording_running || state.recording_runtime_active || state.preview_running || state.preview_runtime_active ||
         state.preview_resources_present || state.recording_resources_present || state.source_restore_pending ||
         state.preview_preparation_restore_pending || state.reconfiguration_status != 0) { return hal::CONTROL_WOULD_BLOCK; }
@@ -155,7 +158,7 @@ int camera_controller::release_test_orientation()
 int camera_controller::apply_test_rotation(hal::display_rotation rotation)
 {
     if (!m_orientation) { return hal::CONTROL_UNSUPPORTED; }
-    const auto before = m_camera.getStatus();
+    const auto before = m_video.getStatus();
     if (before.uvc_resources_present || before.uvc_restore_pending || before.recording_running || before.recording_runtime_active) { return hal::CONTROL_WOULD_BLOCK; }
     int status = m_orientation->set_test_enabled(true);
     if (status == 0) { status = m_orientation->set_test_rotation(rotation); }
@@ -166,12 +169,15 @@ int camera_controller::apply_test_rotation(hal::display_rotation rotation)
     }
     m_test_rotation = rotation;
     // 未准备预览时只改变来源；后续prepare会直接读取新方向。
-    return before.preview_prepared ? m_camera.pollDisplayRotation() : hal::CONTROL_OK;
+    return before.preview_prepared ? m_video.pollDisplayRotation() : hal::CONTROL_OK;
 }
 
 int camera_controller::execute(const camera_command& command, std::optional<recording_capabilities>& capabilities, std::optional<hal::exposure_status>& exposure)
 {
     switch (command.operation) {
+    case camera_operation::start_board_recording: return m_video.startBoardRecording();
+    case camera_operation::stop_board_recording: return m_video.stopBoardRecording();
+    case camera_operation::query_board_recording: return m_video.refreshBoardRecording();
     case camera_operation::set_auto_exposure: return m_camera.setAutoExposure(command.auto_exposure);
     case camera_operation::set_exposure_time: return m_camera.setExposureTime(command.exposure_us);
     case camera_operation::query_exposure: {
@@ -183,18 +189,18 @@ int camera_controller::execute(const camera_command& command, std::optional<reco
     case camera_operation::test_portrait: return apply_test_rotation(hal::display_rotation::ROTATION_0);
     case camera_operation::test_landscape: return apply_test_rotation(hal::display_rotation::ROTATION_90);
     case camera_operation::test_orientation_release: return release_test_orientation();
-    case camera_operation::request_uvc_keyframe: return m_camera.requestUvcKeyframe();
-    case camera_operation::start_uvc: return m_camera.startUvc(command.uvc);
-    case camera_operation::stop_uvc: return m_camera.stopUvc();
-    case camera_operation::prepare_preview: return m_camera.preparePreview();
-    case camera_operation::start_preview: return m_camera.startPreview();
-    case camera_operation::stop_preview: return m_camera.stopPreview();
-    case camera_operation::release_preview: return m_camera.releasePreview();
-    case camera_operation::prepare_recording: return m_camera.prepareRecording(command.recording);
-    case camera_operation::start_recording: return m_camera.startRecording();
-    case camera_operation::stop_recording: return m_camera.stopRecording();
-    case camera_operation::release_recording: return m_camera.releaseRecording();
-    case camera_operation::retry_reconfiguration: return m_camera.retryPreviewReconfiguration();
+    case camera_operation::request_uvc_keyframe: return m_video.uvcService().requestKeyframe();
+    case camera_operation::start_uvc: return m_video.startUvc(command.uvc);
+    case camera_operation::stop_uvc: return m_video.stopUvc();
+    case camera_operation::prepare_preview: return m_video.preparePreview();
+    case camera_operation::start_preview: return m_video.startPreview();
+    case camera_operation::stop_preview: return m_video.stopPreview();
+    case camera_operation::release_preview: return m_video.releasePreview();
+    case camera_operation::prepare_recording: return m_video.prepareRecording(command.recording);
+    case camera_operation::start_recording: return m_video.startRecording();
+    case camera_operation::stop_recording: return m_video.stopRecording();
+    case camera_operation::release_recording: return m_video.releaseRecording();
+    case camera_operation::retry_reconfiguration: return m_video.retryPreviewReconfiguration();
     case camera_operation::query_recording_capabilities: {
         recording_capabilities value;
         const int status = m_camera.queryRecordingCapabilities(command.capability_query, value);
@@ -210,7 +216,7 @@ void camera_controller::publish_state()
     camera_status state;
     int status = hal::CONTROL_OK;
     try {
-        state = m_camera.getStatus();
+        state = m_video.getStatus();
         state.orientation_test_supported = m_orientation != nullptr;
         state.test_rotation = m_test_rotation;
     }
@@ -265,6 +271,8 @@ void camera_controller::poll_display_rotation()
         retry_state_query = m_snapshot.state_query_status != hal::CONTROL_OK;
     }
     if (retry_state_query) { publish_state(); }
+    try { m_video.refreshBoardRecording(); } catch (...) { /* 下次轮询/stop继续处理清理。 */ }
+    publish_state();
     // 失败测试已归还会话时，普通释放操作完成全部残留清理后再关闭模拟。
     if (m_test_rotation) {
         if (release_test_orientation() == hal::CONTROL_OK) { publish_state(); }
@@ -277,7 +285,7 @@ void camera_controller::poll_display_rotation()
         m_snapshot.polling_rotation = true;
     }
     int status;
-    try { status = m_camera.pollDisplayRotation(); }
+    try { status = m_video.pollDisplayRotation(); }
     catch (...) { status = hal::CONTROL_INVALID_STATE; }
     publish_state();
     {

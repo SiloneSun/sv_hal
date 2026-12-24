@@ -1,4 +1,8 @@
 #include "sigma_308_factory.h"
+#ifdef SV_HAL_ENABLE_UAC
+#include "audio/sigma_308_audio.h"
+#include "audio/sigma_308_av_recorder.h"
+#endif
 #ifdef SV_HAL_ENABLE_UVC
 #include "uvc/sigma_308_uvc.h"
 #endif
@@ -38,6 +42,15 @@ std::unique_ptr<hal::uvc_device> sigma_308_factory::create_uvc(hal::node_id id)
     return device;
 }
 #endif
+#ifdef SV_HAL_ENABLE_UAC
+std::unique_ptr<hal::uac_device> sigma_308_factory::create_uac()
+{
+    if (uac_device_created) { return nullptr; }
+    if (!audio_runtime) { audio_runtime = std::make_shared<bsp_308g::uac_runtime>(); }
+    auto device = std::make_unique<sigma_308_uac_device>(audio_runtime);
+    uac_device_created = true; return device;
+}
+#endif
 sigma_308_factory::sigma_308_factory() = default;
 sigma_308_factory::~sigma_308_factory() { bsp_308g::set_screen_orientation_test(false); }
 int sigma_308_factory::set_test_enabled(bool enabled)
@@ -57,7 +70,7 @@ int sigma_308_factory::set_test_rotation(hal::display_rotation rotation)
 
 std::int32_t sigma_308_factory::query_node_support(hal::HW_TYPE type, hal::node_id id) const
 {
-    if (type <= hal::HW_TYPE_UNKNOWN || type > hal::HW_TYPE_UVC_SINK) {
+    if (type <= hal::HW_TYPE_UNKNOWN || type > hal::HW_TYPE_AV_RECORDER) {
         return hal::CONTROL_INVALID_ARGUMENT;
     }
     if (type == hal::HW_TYPE_SCL) {
@@ -67,6 +80,9 @@ std::int32_t sigma_308_factory::query_node_support(hal::HW_TYPE type, hal::node_
     if (id != hal::kDefaultNodeId) { return hal::CONTROL_UNSUPPORTED; }
 #ifdef SV_HAL_ENABLE_UVC
     if (type == hal::HW_TYPE_UVC_SINK) { return hal::CONTROL_OK; }
+#endif
+#ifdef SV_HAL_ENABLE_UAC
+    if (type == hal::HW_TYPE_AUDIO_CAPTURE || type == hal::HW_TYPE_UAC_SINK || type == hal::HW_TYPE_AV_RECORDER) { return hal::CONTROL_OK; }
 #endif
     switch (type) {
     case hal::HW_TYPE_SENSOR:
@@ -95,6 +111,14 @@ sigma_308_factory::create_node(hal::HW_TYPE hw_type, hal::node_id id)
     if (hw_type == hal::HW_TYPE_UVC_SINK) {
         if (!uvc_runtime || !uvc_device_created) { return {hal::CONTROL_INVALID_STATE, nullptr}; }
         return {hal::CONTROL_OK, std::make_shared<sigma_308_uvc_sink>(uvc_runtime)};
+    }
+#endif
+#ifdef SV_HAL_ENABLE_UAC
+    if (hw_type == hal::HW_TYPE_AV_RECORDER) { return {hal::CONTROL_OK, std::make_shared<sigma_308_av_recorder>()}; }
+    if (hw_type == hal::HW_TYPE_AUDIO_CAPTURE) { return {hal::CONTROL_OK, std::make_shared<sigma_308_audio_capture>()}; }
+    if (hw_type == hal::HW_TYPE_UAC_SINK) {
+        if (!audio_runtime || !uac_device_created) { return {hal::CONTROL_INVALID_STATE, nullptr}; }
+        return {hal::CONTROL_OK, std::make_shared<sigma_308_uac_sink>(audio_runtime)};
     }
 #endif
     switch (hw_type) {

@@ -124,6 +124,11 @@ std::int8_t pipeline::init()
     m_initialized=true;
     return 0;
 }
+bool pipeline::is_initialized() const
+{
+    std::lock_guard<std::mutex> lock(m_state_mutex);
+    return m_initialized;
+}
 std::int8_t pipeline::deinit()
 {
     control_lock lock(*this);

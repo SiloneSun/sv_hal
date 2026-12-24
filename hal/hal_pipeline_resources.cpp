@@ -107,6 +107,12 @@ std::int8_t pipeline::prepare_feature(
 {
     control_lock lock(*this);
     if (!lock.owns_lock()) { return CONTROL_WOULD_BLOCK; }
+    return prepare_feature_inner(std::move(feature), prepare);
+}
+
+std::int8_t pipeline::prepare_feature_inner(
+    std::string feature, const std::function<std::int8_t(resource_request&)>& prepare)
+{
     if (m_reconfiguration) { return CONTROL_INVALID_STATE; }
     if (feature.empty() || !prepare) { return CONTROL_INVALID_ARGUMENT; }
     if (!m_initialized || m_running || !m_cleanup_order.empty() || !m_preparing_feature.empty() ||

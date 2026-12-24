@@ -19,7 +19,7 @@
 - 函数内部临时使用的简短筛选、比较和局部辅助操作可以使用 lambda，不禁止 lambda 本身。
 - 需要多个步骤、独立错误处理或多层嵌套的 lambda，应检查是否适合提取为具名函数。
 - 回调接口处可以保留仅转发具名函数的简短 lambda，不为消除 lambda 引入额外继承层或改变既有生命周期规则。
-- camera 的预览准备流程位于 `preparePreviewResources()`，节点申请入口为 `acquireCameraNode()`；`preparePreview()` 负责准备阶段的状态和结果处理。
+- 预览、录像和UVC媒体准备的节点组织已按第31.5、31.7、31.8节迁入pipeline需求实现；camera负责原业务协调和状态结果。旧acquireCameraNode等准备入口已删除；动态重配编排按31.9迁入pipeline；service/App组装拆分进度及验证边界以31.11为准。
 
 ### 1.2 HAL 内部并发保护
 
@@ -72,7 +72,7 @@
 
 ## 4. 业务功能与资源生命周期：已确认约束
 
-- 相机业务封装在 `sx_app::camera` 及相关业务模块内，main 负责入口与信号处理等应用控制，不堆积相机链路细节。
+- 相机预览/录像/ISP业务封装在 `sx_app::camera_service`；App独立组装UVC服务和视频协调模块，main负责入口与信号处理，不堆积节点编排细节。当前拆分及验收范围见31.11。
 - 业务功能采用 prepare、start、stop、release 四个阶段。预览对应 `preparePreview()`、`startPreview()`、`stopPreview()`、`releasePreview()`。
 - prepare 负责资源准备及逻辑连接，不得仅因节点初始化或连接就向业务下游送帧；start 才使能实际数据流。
 - stop 停止该功能的数据流并保留可再次启动所需资源；release 释放该功能申请的资源。具体平台可以在内部调整资源申请时机，但不能破坏上述 app 可观察语义。
@@ -1058,3 +1058,203 @@
 - guvcview新增“回头 / Turn Back”按钮，根据支持位启用；后台线程仍只发送UVC协议，不直接访问设备App对象。需要先初始化且电机已开启，接收结果与最近执行结果分别显示。旧设备不报告支持时按钮禁用。
 - 本次设备文件：hal/hal_gimbal.h；app/gimbal/gimbal_control.h、gimbal_controller.cpp；app/control/application_control.h、application_controller.h/.cpp；hal_adaptor/zhiyun/zhiyun_gimbal.h/.cpp；bsp/308g/gimbal/zhiyun_protocol.h；app/uvc/uvc_controls.cpp；tests/gimbal_controller_test.cpp、zhiyun_gimbal_test.cpp、uvc_controls_test.cpp；本规则文档。
 - 本次主机文件：guvcview/sv_uvc_control.h/.c、gui_gtk3_sv_controls.c；tests/sv_uvc_transport_test.c；SV_UVC_CONTROLS.md。主机本机编译安装及传输模拟测试通过；设备只静态检查，新增设备测试源码未编译/执行，回头动作及方向仍待用户上板验证。
+
+
+## 30. UAC与音频共享设计讨论（2026-12-23，尚未实现）
+
+### 30.1 application_controller模块动态接入：已确认待办
+
+- 用户指出application_controller仅通过构造参数接收各模块控制入口，难以应对运行期间模块能力增加或撤销。本轮先记录问题，不修改构造、模块所有权或现有调用逻辑；不把构造时固定入口作为后续长期约束。
+- 后续设计模块注册/撤销时，必须区分入口是否存在、模块是否prepared/running、是否暂时故障。撤销期间先拒绝新提交，处理排队与在途命令，结束回调和数据交付后再释放对象；不能仅替换裸指针或清空shared_ptr就宣称安全。
+- 具体接口、所有权、线程同步和撤销后结果查询规则待讨论确认。
+
+### 30.2 音频采集须考虑录像与UAC共用：已确认设计要求
+
+- 用户要求考虑未来录像收音与UAC共用音频采集。音频采集不能封死在UAC业务内部；UAC停流/释放不能中断仍运行的录像音频，反之亦然。
+- UAC与camera业务分离；application_controller负责控制与状态入口，PCM数据不经该控制器转发。具体独立audio模块及HAL接口尚未实现。
+- 现有第4节与HAL规则禁止同一个node同时归属多个pipeline，不能将MIC节点直接登记到camera和UAC各自的pipeline作为共享方案；std::shared_ptr对象共享不等于硬件准备/运行申请共享。
+
+### 30.3 待确认建议：独立audio模块拥有公共音频pipeline
+
+- 建议MIC采集node只属于audio模块的公共音频pipeline，录像和UAC分别申请音频功能及各自输出分支。camera视频pipeline通过音频业务契约申请/订阅，不登记同一个MIC node。
+- 分别管理准备申请与运行申请；首次运行启动采集，最后运行者停止；最后资源申请撤回后释放。单个分支启动失败仅撤回自己的申请，分支停止先结束交付再撤回占用。
+- 同一份带时间戳的PCM可由独立消费者共享持有，队列有界；UAC慢/断线不能阻塞录音。不同采样率/声道诉求通过明确协商或各自转换分支处理，禁止静默重配其他消费者；首版格式与转换范围待确认。
+- 音视频合成由录像会话协调时间戳、轨道及失败回退，不由UAC或MIC驱动承担。当前原始视频码流文件不能直接追加PCM当作带声音录像，需要另行选择音频编码与封装。
+- 本节为讨论建议，不是已确认实现方案；本轮仅更新此规则文档，无代码修改、编译或运行验证。
+
+
+## 31. App持有pipeline与service职责调整：已确认方向（2026-12-23确认，分阶段实现中）
+
+### 31.1 所有权及创建职责
+
+- 用户确认App创建并持有pipeline，将按业务使用pipeline的权限提供给cameraservice、uvcservice、uacservice等；各service通过pipeline实现业务，不再由camera私有持有公共pipeline。功能级准备、运行与释放仍独立，不能因共用pipeline而整图启停或清理其他service的申请。
+- 用户进一步明确：service提出业务需求后，具体需要申请哪些节点（Sensor/ISP/SCL等）及链路组织的决策由pipeline承担，不能仅把factory调用封装一下却继续由camera/service逐个决定全部节点。
+- factory保持独立，负责具体Create及平台实现选择，是HAL架构基础。本次方向不取消、不合并factory，不将具体adaptor构造写入通用pipeline。
+- 业务需求如何表示、pipeline如何选择节点组合、平台差异如何通过backend/配置等方式表达，属于后续接口设计，尚未确定；不能将待选实现方式写成已批准接口。通用HAL不直接依赖SigmaStar类型的规则保持。
+
+### 31.2 camera拆分及音频共享
+
+- 原camera面向上层的相机业务交给cameraservice，UVC业务交给uvcservice；原camera内节点组合/申请组织迁入pipeline，具体对象创建仍委托factory。
+- UAC与camera保持业务独立；未来录像和UAC的公共MIC采集在同一pipeline内按功能共享，保留节点/连接的准备申请与运行申请分别管理的规则。
+- 第30.3节“独立audio模块拥有公共音频pipeline”为此前待确认建议，不作为本次实施依据；本次确认方向为App持有并授权公共pipeline。是否还需音频业务辅助模块须后续细化，不能另建跨pipeline共享同一MIC节点的方案。
+- 现有UVC框架prepare不预选视频尺寸、不锁Sensor的语义保留；UAC框架准备与实际音频采集也须区分，具体接口待设计。
+
+### 31.3 明确保留的待办及实施边界
+
+- 用户同意引用计数不能解决共享配置冲突，但完整跨service业务协调本轮暂不实现，保留后续设计。延后不意味着允许静默重配/停止其他运行功能，现有互斥和拒绝不兼容请求的保护不能在拆分时移除。
+- application_controller运行期间增加、撤销模块能力同样保留待办，本轮不改其注册、所有权与撤销机制。
+- 2026-12-24用户确认纳入分阶段计划：先固定基线，再迁移pipeline所有权、增加需求/链路组织入口、拆分UVC业务，稳定后接入音频/UAC及录像音频共享；每阶段独立验证。计划见[Service与Pipeline重构计划](/home/sunxilong/work/tftp/my_doc/my_documents/sx_works/2026-12-24-sv_hal-Service与Pipeline重构计划.md)，包含T1配置冲突协调、T2动态模块接入/撤销等完整待办。具体新接口仍待细化，计划登记不代表已执行重构。
+- 本轮仅记录确认结果，修改本规则文档；未修改代码、编译或运行测试。
+
+
+### 31.4 P0源码基线盘点与P1所有权迁移（2026-12-24，用户确认编译通过，上板待验收）
+
+- 用户同意开始分阶段实施。本轮完成P0源码/历史反馈盘点，P1代码已写入；后续用户反馈编译通过，软件测试执行及板端验收尚无反馈，不能将计划状态写成全面验收通过。P2至P5不在本轮实现。
+- App main先创建factory，再创建公共pipeline并显式init，最后构造camera(factory,pipeline)。camera改为借用不可换绑的非拥有指针；factory及pipeline必须覆盖camera寿命。camera不再创建backend、创建/销毁或init/deinit公共pipeline；原ensurePipeline改为只读checkPipelineReady，App未初始化时prepare返回INVALID_STATE。
+- pipeline新增加锁的is_initialized只读查询，仅表示图自身的初始化状态，不代表feature就绪、硬件可用或资源已预留。
+- P1暂不拆camera业务，camera::deinit仍撤回本模块preview/recording/uvc，保留既有接管/恢复和线程，不整图关闭其他feature。后续P3才把uvc业务交给独立service。
+- 正常退出保持协议停止/回调解除→测试清理→App/controller关闭→camera停止/释放→App pipeline.deinit；失败仍返回非零，析构尽力重试。声明顺序保证异常展开camera先于pipeline析构，factory最后析构。
+- configureSclOutputPort、预览/录像重配及UVC准备中保存的SCL恢复回调不再捕获camera::this，改为捕获公共pipeline地址和节点；restoreSclOutputPortConfig为静态函数并显式接收pipeline。保留回调可在camera析构后由App/pipeline重试。同步创建/准备回调暂仍允许捕获this，不存储到后续生命周期。
+- 更新既有camera_lifecycle/camera_controller测试所有真实camera构造，显式创建初始化pipeline；新增源码覆盖未init拒绝、camera反复使用、其他feature继续运行、camera析构失败后的SCL恢复（含方向重配替换后的回调）。按用户规则未编译/执行这些测试。
+- P0详细行为/线程/状态/异常对应表、本轮文件与验收清单见[重构计划第10节](/home/sunxilong/work/tftp/my_doc/my_documents/sx_works/2026-12-24-sv_hal-Service与Pipeline重构计划.md)。T1完整冲突协调、T2动态模块注册/撤销及T3至T7待办继续保留。
+
+- P1用户编译反馈后的P2预览接口草案见[重构计划第11节](/home/sunxilong/work/tftp/my_doc/my_documents/sx_works/2026-12-24-sv_hal-Service与Pipeline重构计划.md)。草案建议分开解析需求、既有业务许可、执行准备，节点组合留在pipeline侧且保留独立factory；具体上下文及接口尚待审阅，本轮没有P2代码实现。
+
+
+### 31.5 P2预览需求解析与链路迁移子步骤（2026-12-24，未编译/未上板）
+
+- 用户同意“pipeline解析预览需求→camera保留原录像预热协调→pipeline通过factory执行准备”的具体边界。本轮只迁移预览准备；P2录像/UVC节点编排及P3 service拆分尚未实施，P1仅获用户编译通过反馈。
+- HAL新增preview_request（初始源规格、显示能力缺失时的输出基线、是否保持当前源）、不可复制的preview_preparation及preview_result。service不提供Sensor/ISP/SCL节点清单或端口；上下文只公开目标source规格，不暴露暂存node。
+- pipeline::resolve_preview在控制互斥下查询factory/节点/屏幕方向，暂存未初始化Display，既不登记feature也不init媒体节点；factory保持独立。外部查询/创建和暂存对象销毁不持pipeline状态锁，避免回调重入查询死锁。
+- camera::preparePreview仍检查原业务状态，调用resolve_preview，随后coordinatePreviewPreparation保留原优先级与失败恢复快照，再调用prepare_preview。成功后才更新预览输出和释放基线；失败仍查询/重试原feature清理与旧录像预热恢复。
+- prepare_preview消费一次性上下文，检查所属pipeline、调用线程、源对象身份及规格；中途公共源替换或原本无源却出现新源时返回WOULD_BLOCK。业务协调允许重配同一个源；preserve_source下额外拒绝源规格变化，不静默修改运行编码源。
+- HAL内部hal_pipeline_preview.cpp组织现有Sensor→ISP→SCL→Display逻辑链路，先设置Sensor模式后init、连接上游后查询SCL能力、复查屏幕方向、登记可撤回配置、初始化Display并连接。此子步骤采用当前逻辑角色/端口约定，并非已实现任意拓扑自动规划；具体硬件映射/支持仍交adaptor/factory。
+- 通用传感器选择、预览几何和SCL配置key/apply/restore分别提取至hal_sensor_mode_selection.h、hal_preview_geometry.h、hal_scl_configuration.h。App的旧sensor_mode_selection.h转发通用函数，录像/UVC及动态重配暂保留原接口，避免算法复制和HAL反向包含App。
+- camera原selectPreviewPreparation/preparePreviewResources及无调用的configurePreviewOutput移除；factory Create实现、硬件方向补偿、App命令和feature名不变。SDK递归收集HAL新文件；CMake显式camera测试目标增加hal_pipeline_preview.cpp。
+- 新增pipeline预览测试源码复用camera_lifecycle的软件factory，覆盖不初始化解析、查询Display复用、上下文一次性/同图/同线程、源过期、保持源的等比显示、晚失败和延后清理、方向变化。继承P1析构后恢复测试；尚未编译或运行。
+- 静态差异、依赖和算法源码比较通过；当前P2预览代码尚未用户编译/上板，不能沿用P1编译结果。完整跨service冲突协调和动态模块注册/撤销等待办不变。详情见[重构计划第12节](/home/sunxilong/work/tftp/my_doc/my_documents/sx_works/2026-12-24-sv_hal-Service与Pipeline重构计划.md)。
+
+
+### 31.6 SDK可选功能切换的增量构建修复（2026-12-24，未实际编译）
+
+- 用户在UVC开启后切为仅Web（WEB=1/HID=0/UVC=0），链接仍从main/factory对象引用uvc_service、uvc_runtime及UVC adaptor。源码已有条件宏保护，SDK按开关正确排除UVC实现；根因是公共compile.mk仅跟踪源码/头文件时间戳，不跟踪编译宏变化，复用了UVC=1的旧对象。读取现有对象符号表可见残留UVC未定义引用，不是新的预览规划接口缺少实现。
+- hal_demo2.mk新增按ARCH区分的.hal_build_config配置依赖，记录HAL_PLATFORM/WEB/HID/UVC；内容变化更新mtime，当前选入的本应用C/C++对象依赖它，开关来回切换均触发重编译，配置不变不重复编译。首次没有配置文件也会重编译旧对象。辅助规则恢复包含前的默认Make目标，不改公共SDK、不清理其他应用；同工作目录不同配置不可并发构建。
+- hal_build.sh位于sample_code根目录：保留用户仅Web默认，支持环境变量覆盖，按脚本所在目录执行；set -euo pipefail及工具/产物检查确保make/objcopy/strip失败后停止，不再误处理旧产物或继续输出部署成功。仍使用原工具链和copy_file，不执行脚本自动切换USB/网络。
+- Web operation_name补齐UVC/曝光六个App枚举，只修复状态名称映射及-Wswitch警告，不增加HTTP命令或UI操作。
+- tests/build_switch_test.py在临时目录使用占位源码、touch-only Make规则和模拟make/objcopy/strip/copy_file，验证UVC→Web→UVC、HID、配置不变、默认目标及$<语义、失败不部署。模拟通过；没有调用SDK Makefile或编译器，没有修改实际对象/部署产物。真实Docker编译和链接仍待用户复验，P2不能标为验收通过。
+
+
+### 31.7 P2录像准备需求与链路迁移（2026-12-24，用户Web测试通过，UVC待验证）
+
+- 用户在前一轮预览迁移及构建开关修复后反馈“测试通过，可以继续”，未逐项列明用例范围；记录为此前步骤的用户反馈，不扩大为本轮录像迁移、全部开关或失败路径已验收。
+- 新增recording_pipeline_request、一次性recording_preparation及recording_pipeline_result；pipeline::resolve_recording负责查询源/方向/候选及目标预览几何，不init节点或登记feature；camera保留原业务许可和预览源恢复，再由prepare_recording通过recording feature组织Sensor→ISP→SCL→VENC→BITSTREAM_SINK。
+- 原用户意图入口先核对方向/候选，再协调预览源；最终选择仍在SCL绑定后复查真实能力/方向。确定配置与UVC失败恢复不套推荐规格列表，可指定原源。camera仅在准备成功后发布编码结果及释放基线，文件路径/start/stop/release代码保持。
+- 通用video_encode_request和纯规格选择函数迁入hal_video_selection.h，App旧名称保留别名/转发；六个函数体经标识符规范化比较与原版一致。factory独立不变，HAL不反向包含App或平台头。类型实现位置变化需重建，不承诺外部二进制ABI不变。
+- hal_video_resources.h共用源及普通节点申请；hal_scl_configuration.h补共用可撤回配置，预览准备使用同一工具。恢复回调不捕获camera/context/request；上下文需同图/同线程、单次消费，失败亦消费。resolve查询与暂存对象销毁不持状态锁，既有App串行控制及feature失败清理语义保留。
+- camera旧录像准备节点编排/创建/选择入口移除；动态源重配及UVC媒体编排仍保留待后续迁移。选择入口catch显式置失败，避免解析成功后的创建异常被误当成成功；新增源码覆盖晚失败、异常恢复、旧配置兼容、上下文及共享预览隔离，尚未编译/执行。
+- 本轮静态差异/依赖/算法比较通过；build_switch_test.py隔离模拟重新通过，未调用编译器或实际SDK构建/部署。CMake两个真实camera测试目标补录像pipeline实现；用户仍需Docker编译、录像与UVC失败恢复及横竖屏回归。详细文件清单和验收见[重构计划第14节](/home/sunxilong/work/tftp/my_doc/my_documents/sx_works/2026-12-24-sv_hal-Service与Pipeline重构计划.md)。T1共享配置冲突、T2动态模块接入/撤销和音频待办继续保留。
+
+- 后续用户明确RNDIS与UVC互斥、Web依赖RNDIS，暂缓UVC测试；随后反馈“web测试通过”。本轮录像迁移记为RNDIS＋Web模式用户测试通过，不推定具体未报告用例、C++自动化测试或故障注入已执行。UVC拉流、预热接管、启动失败恢复及UVC配置回归仍未验证，后续单独切换USB模式测试，不要求同时测试两种模式。此反馈更新本节交付时待验收状态，助手仍未编译或操作板端。
+
+
+### 31.8 P2 UVC媒体准备节点编排迁移（2026-12-24，用户Web验证通过，UVC实测暂缓）
+
+- 用户在Web录像测试通过后同意继续，本轮只迁移UVC主机选定规格后的媒体准备；不改USB框架prepare、不注册新回调、不拆service、不接音频。uvc_service框架prepared不选尺寸/不锁Sensor的语义保留，USB回调仍通过App队列进入camera。
+- 新增hal_pipeline_uvc.h/.cpp的resolve_uvc_stream、一次性uvc_stream_preparation及prepare_uvc_stream。先校验sink/VENC/候选/Sensor，App按旧规则撤回未运行录像及协调预览后，由pipeline经独立factory组织Sensor→ISP→SCL→VENC→UVC_SINK，prepare不start。主机宽高和格式保持，不能按屏幕交换。
+- UVC预检必须发生在释放旧录像之前；仅录像预热时正常撤回也会移除Sensor，因此prepare允许当前无源时按目标新建。有源时要求原观察对象，拒绝中途新出现/替换的源；录像feature未撤回则拒绝实际准备，不自行停止录像。完整业务配置冲突仍为T1待办。
+- 源/编码比例及帧率检查从camera::applyRecordingSclOutput提取至hal_scl_configuration.h::apply_video_encoding_output，camera动态重配保留转发。SCL恢复继续使用相同key，保存回调只捕获图/节点/配置，不捕获camera/context；resolve查询及查询对象销毁不持状态锁。
+- 删除camera旧UVC规格/节点创建和prepareUvcResources，以及已无调用的acquireCameraNode/createCameraSensor/acquireCameraSensor和m_uvc_encoder缓存。camera原接管快照、恢复、启停、关键帧和停流后预览恢复主体未改；录像动态重配及service拆分仍未迁移，不能称P2整体验收。
+- 两个CMake真实camera测试目标增加新HAL实现；生产递归收集，只有通用媒体编排常驻，不引入USB平台依赖。既有lifecycle测试主体保留，新增上下文、预检/互斥、旧源撤回/换源、H264/MJPEG、主机竖向尺寸、输入比例、晚失败和延后清理测试源码，尚未编译/运行。
+- 静态比较确认原UVC选择算法、SCL校验、UVC恢复/启停、录像准备/启停和USB框架服务未改变对应语义；git diff --check及build_switch_test.py隔离模拟通过，没有编译/部署/上板。UVC实测按用户安排另行切换USB模式，不能用Web通过替代，不要求RNDIS与UVC同时测试。完整文件清单、风险和接手入口见[重构计划第15节](/home/sunxilong/work/tftp/my_doc/my_documents/sx_works/2026-12-24-sv_hal-Service与Pipeline重构计划.md)。T1/T2及音频待办继续保留。
+
+
+- 31.8后续验收反馈：用户确认“web验证通过，可以继续”。只记为UVC媒体编排迁移后的RNDIS＋Web回归通过，不推定实际UVC流、USB重连/接管恢复或全部C++测试通过；UVC实测仍按用户要求暂缓。
+
+### 31.9 P2视频动态重配编排迁移（2026-12-24，未编译/未上板）
+
+- 延续已确认职责，本轮将camera中Sensor/SCL/编码器动态重配计划组织迁入pipeline，再进行后续service拆分。camera保留屏幕方向/录像运行许可、协调快照、业务状态和自动重试屏障；UVC框架prepared不选尺寸及录像运行冻结源的规则不变。
+- 新增hal_pipeline_video_reconfiguration.h/.cpp与pipeline::reconfigure_video，接收目标源、参与的preview/recording配置意图及初始释放基线，不接收节点/端口/业务回调。保留原推荐规格选择、显式意图和确定配置恢复语义，成功才返回encoder。
+- 需求查询/生成计划和执行事务保持一次控制权，外部设备查询时释放状态mutex；计划在锁外析构。旧reconfigure_features公开入口与新需求入口共用reconfigure_features_inner，原校验/执行/失败恢复/提交主体保持，不递归获取控制权。保存回调不捕获camera/局部需求。
+- result.execution_attempted区分需求预检拒绝和已交给原事务入口（包括该入口预检），不代表已实际停流。camera保留原错误屏障策略，能力选择失败不伪装成已执行失败；录像运行/异常不能参与预热重配，共享使用者遗漏仍由原事务拒绝。
+- 删除camera旧appendRecordingReconfiguration及Sensor/预览/编码器和SCL恢复转发回调；camera仅构造按值需求和更新成功配置。原UVC文件、业务快照/恢复、文件命名/录像启停未改；释放基线仍是首次prepare前配置，不替换成中间配置。
+- 两个CMake真实camera测试目标增加新HAL实现；新增直接pipeline重配测试源码覆盖联合预热、计划拒绝、失败回退、保留恢复回调、查询重入、表外确定编码和录像独立重配，尚未编译/执行。静态比较及git diff --check、build_switch_test.py隔离模拟通过，未调用编译器或SDK部署。
+- 本轮需Docker编译和Web横竖屏/录像预热回归；UVC实际测试继续暂缓。完整文件清单与验收见[重构计划第16节](/home/sunxilong/work/tftp/my_doc/my_documents/sx_works/2026-12-24-sv_hal-Service与Pipeline重构计划.md)。service拆分、T1完整配置协调、T2动态模块注册/撤销及音频待办未实现。
+
+
+### 31.10 P3业务拆分已确认职责与第一步分离（2026-12-24，未编译/未上板）
+
+- 用户确认camera_service管理预览/录像/ISP，uvc_service管理USB框架及本次视频流，App视频协调模块承接原互斥、接管、失败恢复与停流后预览恢复；pipeline组织节点配置、factory独立。现有UVC回调/等待最终作为uvc_service内部协议适配部分，仍经App队列控制媒体，不让USB线程直接调用业务。
+- 用户同意分两步：先分离流状态与协调状态、保留旧入口转发；再调整App分发和独立service组装。本轮只实施第一步，不做新的完整冲突协商，不改Web字段或USB协议。
+- 新增app/video/uvc_stream_session.h/.cpp，持有本次uvc feature的ready/failed/协商配置，借用factory/pipeline；负责resolve/prepare/start/release资源及关键帧，不依赖camera或USB服务，不建线程。release_resources不提前清空原事务逻辑状态；完整协调完成时由coordinator在原位置清理缓存。
+- 新增app/video/video_coordinator.h/.cpp，迁入原camera_uvc的接管/恢复及快照。camera原m_uvc_*移除，原入口收为短转发，getStatus合并相同兼容字段。媒体已释放但录像恢复失败时，pending屏障和原协商配置仍保留，不能丢失后续重试所需信息。
+- 本阶段camera兼容持有coordinator，后者内部持有流组件，通过明确过渡friend访问旧camera业务能力；这是分步实现，后续应改由App显式组装并收窄接口，不作为最终服务互相访问私有字段的设计。构造不访问设备；组件析构不回调camera，正常/失败清理沿用camera原deinit顺序及pipeline遗留记录。
+- main、camera_controller、USB框架及控制协议源码未改；CMake两个真实camera测试目标补新实现，生产/SDK递归收集app/video，仅Web也能链接，不引入USB平台库。新增独立流组件与失败恢复兼容状态测试源码，原lifecycle主体保留。
+- 规范化源码比较、依赖/状态引用及git diff --check通过；build_switch_test.py隔离模拟通过。未编译/运行C++测试或上板；用户原暂存区字节保持，未git add/commit/push。上一轮动态重配也未收到新验证反馈，本轮需Docker/Web回归，UVC实测按用户安排暂缓。完整文件和接手入口见[重构计划第17节](/home/sunxilong/work/tftp/my_doc/my_documents/sx_works/2026-12-24-sv_hal-Service与Pipeline重构计划.md)。T1完整配置协调、T2动态模块注册/撤销及音频待办保留。
+
+
+### 31.11 P3第二步：App独立组装及业务分发（2026-12-24，未编译/未上板）
+
+- 31.10之后用户反馈“测试通过”，未列具体范围；仅记第一步用户验收反馈，不推定动态重配全部用例或UVC实测通过。随后用户授权本步：App独立持有camera_service、uvc_service及video_coordinator；camera旧UVC转发、m_video和过渡friend移除。历史章节的旧路径/所有权以本节更新为准。
+- camera_service仅管理预览/录像/ISP，借用factory/pipeline；videoState按值提供业务快照，明确的预览重配/录像恢复接口替代私有访问。UVC资源占用/pending许可由coordinator执行，调用camera业务控制必须保持原App线程串行；禁止通过直接调用service绕开跨业务许可。
+- uvc_service独立持有媒体session和可选uvc_protocol；原USB类改名uvc_protocol_adapter，保留AE/XU、回调/等待/超时/tick。prepareUvc(application,path)在App就绪后创建内部协议，只准备框架，不选择规格/申请媒体；固定的协议创建工具不代表T2动态模块注册已实现。Web-only保持无平台USB依赖。
+- coordinator借用两个service/pipeline，保持旧互斥、预热接管、恢复及停流后方向恢复；媒体资源release不提前清空事务缓存，完整恢复成功才清理。camera_controller保持原队列/线程/会话与状态协议，ISP/能力查询交camera_service，跨业务交coordinator，关键帧交UVC服务；coordinator合并状态。
+- main顺序factory→pipeline→两service→coordinator→controller→application→uvc_protocol_scope→协议前端；逆序析构。正常退出先协议release成功再dismiss scope；异常时scope在App存活期间beginRelease归还控制权，再abort唤醒并结束平台回调。adapter析构abort不访问App，coordinator析构清媒体要求两service/pipeline仍存活。release失败必须反馈，不能宣称平台已释放。
+- CMake显式测试源同步改名/补业务服务；SDK递归收集通用服务。../hal_demo2.mk为-MM遗留.d中的两个已删除头增加空规则，允许旧对象重新生成依赖，不重建旧接口。隔离模拟覆盖开关和旧头依赖，未运行SDK构建。
+- 新增独立服务释放、延后协议组装、正常/异常scope顺序及App析构后adapter清理测试源码；既有lifecycle断言保留。静态方法/队列/协议比较、19文件语法解析、build_switch_test.py隔离模拟及git diff --check通过；未编译、未执行C++测试、未部署/上板。用户index保持，未add/commit/push。
+- 本轮待用户Docker/Web回归；UVC实测按既有安排暂缓，Web不能替代。完整文件清单、边界与接手指南见[重构计划第18节](/home/sunxilong/work/tftp/my_doc/my_documents/sx_works/2026-12-24-sv_hal-Service与Pipeline重构计划.md)。T1配置冲突、T2动态模块接入/撤销及音频/UAC待办继续保留。
+
+
+### 31.12 P4首版UAC接入（2026-12-24，未编译/未上板）
+
+- 用户同意继续UAC首版并接入hal_build.sh、gadget脚本和构建配置。本轮实现MIC→PC通路，App独立持有uac_service，共用原pipeline；camera/UVC及原视频队列实现保持。P3第二步尚无用户编译/上板反馈，不能据授权推定验收通过。
+- 新增HAL音频规格、采集/sink节点及uac_device通知接口，音频元数据独立于视频宽高。pipeline::prepare_uac组织audio_capture→uac_sink，经独立factory创建；同格式源可复用，格式冲突拒绝，不做T1自动协商。prepare_feature_inner仅抽取原事务主体，音频需求在一次控制权内完成兼容检查与申请。
+- 固定48kHz、PCM S16_LE，默认双声道，可用SV_HAL_UAC_CHANNELS=1/2统一配置；实际声道/接线待验收。BSP参考公共sv_audio_dev的I2S_A设备0/组0，保留379G两个interface绑定修复，未照搬SDK demo的ADC_AB。prepare不使能采集，start才Enable及启动单读线程；Read有限超时，消费者只同步短交付。
+- UAC平台线程发现gadget声卡并读取PCM Playback Rate，通过App提交队列通知主线程启停feature；回调不直接操作pipeline/MIC。该厂商mixer表示主机活动的机制及与UVC端点共存尚待实测。USB数据采用有界队列（8包、每包最多8192字节、另有一包在途），满丢最旧并计数；非阻塞ALSA写检查部分写结果。sink stop等待当前写返回；App和pipeline不搬运PCM。
+- application_controller初始构造可选借用uac_control，新增UAC提交/结果/状态，默认无模块UNSUPPORTED；动态注册/撤销仍保留T2。uac_service::tick在main控制线程执行媒体；closing先取消排队请求并唤醒回调，再request_release/join，最后撤回feature。scope在application之后声明，异常退出也先结束USB回调。
+- SV_HAL_ENABLE_UAC默认0，SDK/CMake排除关闭时的平台音频源码；打开依赖公共SDK ALSA基础实现和mi_ai，不编译公共ss_uac.c、不依赖其他应用。配置stamp含uac。hal_build.sh透传开关，仍不自动执行/部署USB脚本。gadget脚本无参数保持纯UVC，新增uvc-uac/uac模式、MIC方向和声道校验；必须更新板端脚本后独立配置。
+- 本轮静态语法/路径/差异/脚本检查及build_switch、configfs临时文件模拟通过；软件测试源码覆盖App分发、生命周期、共享隔离、失败清理、退出与队列容量，但未编译/执行。未编译SDK、未部署、未产生录音、未操作板端USB，不能称PC已经识别或录音成功。
+- 完整文件清单、构建命令、板端/PC测试和风险见[重构计划第19节](/home/sunxilong/work/tftp/my_doc/my_documents/sx_works/2026-12-24-sv_hal-Service与Pipeline重构计划.md)。首版不提供扬声器、共享MIC音量控制、重采样、录像音轨及同步；T1/T2和其余音频待办继续保留。
+
+
+### 31.13 V03内置MIC与UAC配置对齐（2026-12-24，未编译/未上板验证本次修改）
+
+- 用户确认板端hardware_version为3，并授权修改本地代码。已有日志证实旧版48kHz的UAC枚举、MIC读取及ALSA提交计数增长，但录音无声；计数不证明样本有有效幅度。源码对比发现原camera_data_pipe实际使用sv_audio_in_mic的DMIC_A_01，而31.12误参考通用sv_audio_dev的I2S_A。接口选择错误已确认，是否是无声的全部原因仍须实测。
+- 当前V03通路改为DMIC_A_01、16kHz、默认双声道/S16_LE、1024采样点、输出深度8/16，接口增益3/3、数字增益-3dB（-24 step）；删除I2S时钟与双I2S接口配置。保持prepare不Enable、start才Enable的业务语义，不复制原APC降噪或改原应用/公共库。
+- HAL的kUacSampleRate及合法性检查、USB脚本p/c_srate同步为16000，旧48kHz请求拒绝，不进行隐式重采样；runtime按实际配置打印等待日志。读取有限超时调整为100ms，覆盖16kHz下1024点的64ms周期；不使用无限阻塞。
+- MIC准备日志打印接口、采样率、声道、周期、深度、接口/数字增益及读取超时。PCM levels每两秒统计该窗口的各声道绝对峰值（包含-32768）和非零采样数，数据只读，不保存音频文件。全零可帮助定位原始采集静音，非零不等于声学效果已验收。
+- 更新uac_configfs_test.py验证临时属性文件的p/c_srate=16000，uac_service_test.cpp补默认16kHz和拒绝48kHz的测试源码；C++测试未编译/执行。需用户Docker编译部署新程序及项目USB脚本，重新运行uvc-uac使PC重新枚举，再用16kHz录音；仅改PC arecord参数不能修改板端采集，原版gadget脚本若仍声明48kHz也不能替代新版项目脚本。
+- 本节更新31.12的旧I2S/48kHz实现说明；仅针对本次已确认V03配置，不声明V04硬件选择或通用重采样已支持。未执行编译、git add/commit/push或板端操作，无声是否消除仍待用户反馈。
+
+### 31.14 USB配置脚本失败检查（2026-12-24，未上板验证本次修改）
+
+- 用户授权修补sv_hal_uvc_configfs.sh：关键创建/属性写入/链接/清理命令失败立即退出，函数直接调用，避免if/||抑制函数体的set-e；保持现有UVC格式与UAC16kHz参数。
+- 正在使用video0或ttyGS0时拒绝重新配置；复用已挂载configfs，不再整体umount；仅在旧UDC非空时解绑并回读确认，允许未绑定残留重试；旧链接按实际符号链接清理，UVC格式帧目录逐项检查，允许上次中途失败留下空格式目录后重试。
+- 绑定前检查请求的UVC/UAC链接存在及UAC采样率/声道/位宽/关闭扬声器方向；空或多个UDC拒绝，绑定后回读确认，不一致时尝试解除绑定并报错。成功日志只表示控制器绑定，不宣称PC已经完成枚举。
+- tests/uac_configfs_test.py增加整脚本临时文件模拟，覆盖正常路径、十项注入失败（UVC创建/属性/链接、UAC链接、挂载/清理、无或多个UDC、采样率/绑定回读错误）及六种空格式目录恢复；不访问真实USB。shell语法和git diff --check通过，实际内核configfs行为及重复执行仍需板端回归。
+- 用户此前确认guvcview录制的MKV包含设备音频，当前接受MKV；不将MP4列为当前必须实现项。本轮只修改USB脚本、模拟测试及本规则，不修改音视频采集/编码，不执行编译、git add/commit/push。
+
+### 31.15 App初始化时逐项接入控制能力（2026-12-24，未编译/未上板）
+
+- 用户澄清T2的目的在于未来硬件丢失时的异常保护，并非提供UI自由撤销入口；当前只要求init逐项push支持能力，撤销仅预留。故本步不实现设备丢失事件、运行期替换/撤销、请求代次或自动恢复；完整动态撤销仍为后续待办。
+- application_controller改为无参数构造；仅构造线程在start之前调用push_camera(camera_control&)、push_tests(test_control&)、push_uac(uac_control&)、push_gimbal(unique_ptr<hal::gimbal_hal>, timing)，随后start开放请求，再创建/启动协议前端。start只开放App接收，不启动预览、录像、USB或云台电机。
+- 相机/测试/UAC沿用借用所有权，寿命覆盖App及所有协议访问；云台沿用内部持有gimbal_controller和HAL设备，push时创建原线程而不是构造App时创建，不顺便迁移所有权或改关闭顺序。push_gimbal参数按值移交，失败也销毁本次设备；空设备应直接不push，显式传空返回INVALID_ARGUMENT。
+- 同一借用对象重复push幂等；不同对象覆盖返回RESOURCE_BUSY；start之后、close之后或非构造线程push/start返回INVALID_STATE；已start再次start幂等，close后不可重启。start后集合固定，因此本轮没有旧新模块混用请求号的问题，也不声称已实现请求代次隔离。
+- 未start拒绝提交；start时允许部分或无模块。相机未接入返回closed/查询空且state_query_status=UNSUPPORTED，所有操作不可用；测试无模块unavailable/空状态，云台与UAC无模块UNSUPPORTED/不支持快照。协议数据结构、命令编号、原请求队列和历史结果窗口不变；UVC媒体/ISP仍按已有相机命令经相机入口执行，不重复接入USB硬件对象。
+- revoke(capability)仅位于具体application_controller的App管理侧，当前无副作用返回CONTROL_UNSUPPORTED，不加入application_control/Web/HID/UVC协议，不接调用方。未来真正实现时须遵守先前约定：运行/排队/执行/清理/独占时返回忙，prepared不阻止撤销；硬件异常通知与入口失效语义另行设计。
+- 入口接入和查询取得指针时受App锁保护，查询释放锁后调用下游；不持App锁构造云台（其capabilities查询可能访问外部代码），提交仍只在接收/归还计数时短暂持锁。close保留原先先关闭云台线程再等已接收提交返回的顺序，相机/测试/音频业务仍由main收尾。
+- main已使用无参构造→逐项push并检查返回→start→协议准备的顺序；UAC/UVC scope及正常退出顺序保留。application_controller_test迁移原组装并保留原云台/慢测试/关闭并发断言，新增空App、部分接入、重复/覆盖、错误线程、start前后/close后拒绝及撤销无副作用测试源码；尚未编译/执行。
+- 本轮修改app/control/application_controller.h/.cpp、app/main.cpp、tests/application_controller_test.cpp及本规则。静态语法解析、原提交计数/云台分发/退出主体比较、构造调用与协议顺序检查、build_switch隔离模拟及git diff --check通过；未编译、未执行C++测试或上板，用户原暂存区保持，未add/commit/push。完整稳定性测试按用户安排留到收尾。
+
+
+### 31.16 UVC/UAC并行的板端MP4录像（2026-12-24，源码已接入，未编译/未上板）
+
+- 用户确认：录像共享当前UVC的同一VENC及完整编码规格；首版仅H.264，MJPEG录像返回UNSUPPORTED。PC停UVC/断开/换规格先结束旧录像，不自动续录。MIC采集分别短时复制到UAC/录像有界队列，不等待AAC/磁盘；异常不能假报完整录像。此项仅新增UVC运行期间的板端MP4，原独立raw录像路径未改。
+- App独立创建board_recording_service，借用factory/pipeline并交video_coordinator协调；相机队列追加start_board_recording/stop_board_recording/query_board_recording，旧枚举编号保持。pipeline::prepare_av_recording复用当前uvc的Sensor/ISP/SCL/VENC引用及连接，获取兼容MIC和新HW_TYPE_AV_RECORDER节点；MIC规格冲突拒绝，不修改共享源。工厂仍独立负责创建。
+- 本地controlled_venc通过原sv_element交付前扩展点向encoded_consumer短时复制；独立订阅锁使动态detach等待在途回调结束，旧UVC软件连接不变，不修改公共sv_element。MIC保留MI_AI_Data_t::u64Pts，经receive_pcm_at交付；旧UAC默认转发receive_pcm，仍复制到原队列。
+- BSP av_recorder是实际队列/线程模块，mp4_muxer独立负责AnnexB转AVCC、FAAC MPEG4/AAC-LC raw编码及公共libmov写MP4，不依赖sv_stream_demo应用。视频最多60包/16MiB，PCM最多32包/256KiB；满或分配失败关闭入口并报告失败，不静默丢帧伪装完整文件。等首个IDR时保留有界PCM，按采集PTS裁掉视频开始前音频；FAAC首1024 samples的延迟按现有项目经验处理，真实音画同步仍待验收。
+- start先排他申请文件并打开写入器，然后导通队列并请求IDR；最长5秒等两路首帧，运行期任一路3秒无新包记超时。stop关闭入口，采集MI_SYS_GetCurPts共同截止点，排空队列、刷新AAC、写尾、检查fflush/fsync/fclose。录制中数据写入.mp4.part，最终.mp4有空占位文件防覆盖；成功后rename替换占位，失败删除空占位并保留.part。单文件上限1.5GiB，超过记失败；首版不自动分段。
+- 节点stop只报告线程/资源停止结果，文件失败另存recording_status.error；service::stop向控制命令返回文件错误，service::release在文件失败时仍安全撤回资源。coordinator::releaseUvcStream先release录像，再释放UVC，避免文件错误阻止正常撤回共享源。停止录像不关闭UVC/UAC仍使用的VENC/MIC。
+- SVC1现有64字节selector追加13开始、14停止、15只查询缓存；USB线程只异步提交App，开始/停止不等待写盘，不自动重试。13..15的id/completed/result属于相机请求，其他op保持云台编号。flags新增bit8板端录像能力、bit9活跃、bit10正在H.264拉流；48/52/56/60分别为状态枚举、文件错误、视频帧数、AAC帧数。旧客户端忽略尾字段，无需修改USB描述符脚本。App轮询发布工作线程状态，并撤回失败录像残留。
+- guvcview的SV Controls新增独立板端开始/停止及状态，每500ms查询；PC原录像保持。旧固件没有bit8时按钮禁用且不发送新状态查询。源码、传输模拟测试、安装二进制位于独立mycode项目；已本机编译安装和ioctl模拟验证，不代表目标板录像验证通过。
+- 设备新增共享pipeline和真实队列/工作线程测试源码，扩展XU去重、异步编号、状态字段测试；按规则未编译/执行。SDK构建开关隔离模拟和USB脚本临时文件模拟通过；完整build_switch脚本后半因当前sample_code/hal_build.sh不存在未执行，不能声称全脚本通过。C++只做语法解析/差异/依赖检查，未编译SDK、未部署/上板，不执行add/commit/push。
+- 详细计划、文件清单和上板步骤见重构计划第20节。T1完整配置协调、运行期硬件通知/能力撤销及稳定性回归继续保留；不把本次共享路径描述为任意音视频配置协商已经完成。

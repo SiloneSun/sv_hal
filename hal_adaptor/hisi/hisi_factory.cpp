@@ -7,7 +7,7 @@ hisi_factory::~hisi_factory() = default;
 
 std::int32_t hisi_factory::query_node_support(hal::HW_TYPE type, hal::node_id id) const
 {
-    if (type <= hal::HW_TYPE_UNKNOWN || type > hal::HW_TYPE_UVC_SINK) {
+    if (type <= hal::HW_TYPE_UNKNOWN || type > hal::HW_TYPE_AV_RECORDER) {
         return hal::CONTROL_INVALID_ARGUMENT;
     }
     if (id != hal::kDefaultNodeId) { return hal::CONTROL_UNSUPPORTED; }

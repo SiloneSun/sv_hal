@@ -1,15 +1,30 @@
-#include "uvc_service.h"
+#include "uvc_protocol_adapter.h"
 #include "utils/logging.h"
 namespace sx_app {
-uvc_service::uvc_service(application_control& application, std::unique_ptr<hal::uvc_device> backend)
+uvc_protocol_adapter::uvc_protocol_adapter(application_control& application, std::unique_ptr<hal::uvc_device> backend)
     : app(application), device(std::move(backend)) {}
-uvc_service::~uvc_service()
+uvc_protocol_adapter::~uvc_protocol_adapter()
 {
-    // 正常路径必须先beginRelease/tick/release；异常展开只关闭平台并解除回调等待。
-    beginReleaseUvc();
-    if (device) { device->release(); }
+    try { abort(); } catch (...) { SV_LOG_ERROR("uvc", "UVC protocol destructor cleanup failed"); }
 }
-int uvc_service::prepareUvc(const std::string& path)
+int uvc_protocol_adapter::abort()
+{
+    // App销毁前的scope guard必须调用beginRelease+abort；析构重试不再访问App。
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        closing = true; desired.reset(); ++generation; changed.notify_all();
+    }
+    {
+        std::lock_guard<std::mutex> guard(control_mutex);
+        control_token = control_session = control_sequence = control_request_id = 0;
+        last_control_reply = {}; last_control_request = {};
+    }
+    if (!device) { return hal::CONTROL_OK; }
+    device->request_release();
+    return device->release();
+}
+
+int uvc_protocol_adapter::prepareUvc(const std::string& path)
 {
     // 生命周期管理者串行调用；不提交相机命令，不选择Sensor/编码尺寸。
     {
@@ -27,15 +42,15 @@ int uvc_service::prepareUvc(const std::string& path)
     }
     return status;
 }
-int uvc_service::preparation_status() const
+int uvc_protocol_adapter::preparation_status() const
 {
     std::lock_guard<std::mutex> lock(mutex);
     if (closing || !preparation_requested) { return hal::CONTROL_INVALID_STATE; }
     return device->preparation_status();
 }
-int uvc_service::start_stream(const hal::uvc_stream_config& config) { return request(config); }
-int uvc_service::stop_stream() { return request(std::nullopt); }
-int uvc_service::request(const std::optional<hal::uvc_stream_config>& config)
+int uvc_protocol_adapter::start_stream(const hal::uvc_stream_config& config) { return request(config); }
+int uvc_protocol_adapter::stop_stream() { return request(std::nullopt); }
+int uvc_protocol_adapter::request(const std::optional<hal::uvc_stream_config>& config)
 {
     // 序列化SDK启停回调；不持此锁执行App或硬件操作。
     std::lock_guard<std::mutex> callback(callback_mutex);
@@ -54,13 +69,13 @@ int uvc_service::request(const std::optional<hal::uvc_stream_config>& config)
     }
     return closing ? hal::CONTROL_INVALID_STATE : last_status;
 }
-void uvc_service::request_keyframe()
+void uvc_protocol_adapter::request_keyframe()
 {
     std::lock_guard<std::mutex> lock(mutex);
     if (!closing) { idr_requested = true; changed.notify_all(); }
     return;
 }
-void uvc_service::tick()
+void uvc_protocol_adapter::tick()
 {
     if (request_id) {
         const auto result = app.query_camera_command_result(request_id);
@@ -129,13 +144,13 @@ void uvc_service::tick()
     // 满队列时保留待办，主线程继续排空后再次提交，停止请求不丢失。
     return;
 }
-void uvc_service::wait_for_work(std::chrono::milliseconds interval)
+void uvc_protocol_adapter::wait_for_work(std::chrono::milliseconds interval)
 {
     std::unique_lock<std::mutex> lock(mutex);
     changed.wait_for(lock, interval);
     return;
 }
-void uvc_service::beginReleaseUvc()
+void uvc_protocol_adapter::beginReleaseUvc()
 {
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -145,13 +160,13 @@ void uvc_service::beginReleaseUvc()
     if (device) { device->request_release(); }
     return;
 }
-bool uvc_service::settled() const
+bool uvc_protocol_adapter::settled() const
 {
     std::lock_guard<std::mutex> lock(mutex);
     return closing && !request_id && step == phase::idle && completed == generation;
 }
-int uvc_service::cleanup_status() const { return cleanup_error; }
-int uvc_service::releaseUvc()
+int uvc_protocol_adapter::cleanup_status() const { return cleanup_error; }
+int uvc_protocol_adapter::releaseUvc()
 {
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -173,4 +188,9 @@ int uvc_service::releaseUvc()
     // 失败保留释放屏障；成功后同一对象可再次prepare。
     return final_status;
 }
+std::unique_ptr<uvc_protocol> create_uvc_protocol_adapter(application_control& app, std::unique_ptr<hal::uvc_device> backend)
+{
+    return std::make_unique<uvc_protocol_adapter>(app, std::move(backend));
+}
+
 }

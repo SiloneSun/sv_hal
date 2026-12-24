@@ -14,6 +14,9 @@ namespace hal {
         HW_TYPE_LINUX_FB,
         HW_TYPE_BITSTREAM_SINK,
         HW_TYPE_UVC_SINK,
+        HW_TYPE_AUDIO_CAPTURE,
+        HW_TYPE_UAC_SINK,
+        HW_TYPE_AV_RECORDER,
         // 其他硬件类型...
     };
    

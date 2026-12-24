@@ -230,6 +230,11 @@ std::int8_t pipeline::reconfigure_features(reconfiguration_plan plan)
     state->plan = std::move(plan);
     control_lock lock(*this);
     if (!lock.owns_lock()) { return CONTROL_WOULD_BLOCK; }
+    return reconfigure_features_inner(state);
+}
+
+std::int8_t pipeline::reconfigure_features_inner(std::unique_ptr<reconfiguration_state>& state)
+{
     if (m_reconfiguration) { return CONTROL_INVALID_STATE; }
     const auto validated = validate_reconfiguration(*state);
     if (validated != CONTROL_OK) { return validated; }

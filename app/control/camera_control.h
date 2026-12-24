@@ -18,7 +18,8 @@ enum class camera_operation {
     prepare_recording, start_recording, stop_recording, release_recording,
     retry_reconfiguration, query_recording_capabilities,
     test_portrait, test_landscape, test_orientation_release, // 仅持有独占会话的测试入口可提交。
-    start_uvc, stop_uvc, request_uvc_keyframe, query_exposure, set_auto_exposure, set_exposure_time
+    start_uvc, stop_uvc, request_uvc_keyframe, query_exposure, set_auto_exposure, set_exposure_time,
+    start_board_recording, stop_board_recording, query_board_recording
 };
 constexpr std::array<camera_operation, 10> kCameraOperations{{
     camera_operation::prepare_preview, camera_operation::start_preview,
